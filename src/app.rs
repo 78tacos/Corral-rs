@@ -1,0 +1,453 @@
+//! The application core: every fence, the settings, saving, snapping, desktop import, and the desktop
+//! icon/fence visibility rules. (The C# build's `FenceManager`.)
+
+use crate::config::{log, AppConfig, ConfigStore, DoubleClickMode, FenceData};
+use crate::desktop_model::DesktopModel;
+use crate::fence::Fence;
+use crate::icons::IconService;
+use crate::layout::{self, DragMode};
+use crate::link_store::LinkStore;
+use crate::render::Gfx;
+use crate::shell;
+use crate::util::Rect;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Colour choices offered in the menus. All are dark enough for white text over the acrylic blur.
+pub const COLOR_PRESETS: [(&str, &str); 10] = [
+    ("Graphite", "#12141A"),
+    ("Slate", "#3A4660"),
+    ("Blue", "#1B4FB8"),
+    ("Teal", "#0E7C86"),
+    ("Green", "#1F7A3E"),
+    ("Gold", "#9A7B14"),
+    ("Orange", "#C26A12"),
+    ("Red", "#B02A2A"),
+    ("Pink", "#B83D8A"),
+    ("Purple", "#6A3DB8"),
+];
+
+pub const TIMER_SAVE: usize = 1;
+
+/// A drag that started inside one of our own fences.
+pub struct DragPayload {
+    /// Window handle (as an integer) of the fence the items came from.
+    pub source: isize,
+    pub paths: Vec<String>,
+}
+
+pub struct App {
+    pub store: ConfigStore,
+    pub config: RefCell<AppConfig>,
+    pub links: LinkStore,
+    pub gfx: Gfx,
+    pub icons: IconService,
+    pub fences: RefCell<Vec<Rc<Fence>>>,
+    pub model: Cell<DesktopModel>,
+    pub msg_hwnd: HWND,
+    pub current_drag: RefCell<Option<DragPayload>>,
+    pub menu_open: Cell<bool>,
+    hook: RefCell<Option<crate::desktop::Hook>>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+pub fn set_app(app: Rc<App>) {
+    APP.with(|a| *a.borrow_mut() = Some(app));
+}
+
+/// Drops the application object (and with it the icon thread) before the process exits.
+pub fn clear_app() {
+    APP.with(|a| *a.borrow_mut() = None);
+}
+
+pub fn try_app() -> Option<Rc<App>> {
+    APP.with(|a| a.borrow().as_ref().cloned())
+}
+
+pub fn app() -> Rc<App> {
+    try_app().expect("application not initialised")
+}
+
+impl App {
+    pub fn new(store: ConfigStore, msg_hwnd: HWND) -> Option<Rc<App>> {
+        let config = store.load();
+        let links = LinkStore::new(store.directory().join("Links"));
+        let gfx = match Gfx::new() {
+            Ok(g) => g,
+            Err(e) => {
+                log(&format!("Direct2D could not start: {e}"));
+                return None;
+            }
+        };
+        Some(Rc::new(App {
+            store,
+            config: RefCell::new(config),
+            links,
+            gfx,
+            icons: IconService::new(msg_hwnd),
+            fences: RefCell::new(Vec::new()),
+            model: Cell::new(DesktopModel::default()),
+            msg_hwnd,
+            current_drag: RefCell::new(None),
+            menu_open: Cell::new(false),
+            hook: RefCell::new(None),
+        }))
+    }
+
+    // ==========================================================================================================
+    // Lifecycle
+
+    pub fn start(&self) {
+        self.adopt_existing_shortcuts();
+
+        let saved = self.config.borrow().fences.clone();
+        for data in saved {
+            self.open_fence(data);
+        }
+        if self.fences.borrow().is_empty() {
+            self.create_fence("My Fence", None);
+        }
+
+        self.keep_on_screen();
+        self.apply_desktop_icons();
+        *self.hook.borrow_mut() = crate::desktop::install_hook(self.msg_hwnd);
+    }
+
+    pub fn shutdown(&self) {
+        *self.hook.borrow_mut() = None;
+        self.save_now();
+        // Never leave the user's desktop icons hidden once we are not around to show fences.
+        if !crate::desktop::icons_visible() {
+            crate::desktop::set_icons_visible(true);
+        }
+    }
+
+    pub fn request_save(&self) {
+        unsafe {
+            SetTimer(Some(self.msg_hwnd), TIMER_SAVE, 500, None);
+        }
+    }
+
+    pub fn save_now(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.msg_hwnd), TIMER_SAVE);
+        }
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in &fences {
+            f.capture_bounds();
+        }
+        let data: Vec<FenceData> = fences.iter().map(|f| f.data.borrow().clone()).collect();
+        let mut cfg = self.config.borrow_mut();
+        cfg.fences = data;
+        self.store.save(&cfg);
+    }
+
+    fn open_fence(&self, data: FenceData) -> Option<Rc<Fence>> {
+        let fence = Fence::create(data)?;
+        let visible = self.model.get().fences_visible;
+        if !visible {
+            fence.set_visible(false);
+        }
+        self.fences.borrow_mut().push(fence.clone());
+        Some(fence)
+    }
+
+    pub fn fence_by_hwnd(&self, hwnd: HWND) -> Option<Rc<Fence>> {
+        self.fences.borrow().iter().find(|f| f.hwnd() == hwnd).cloned()
+    }
+
+    pub fn on_icons_ready(&self) {
+        if self.icons.pump() {
+            let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+            for f in fences {
+                f.render();
+            }
+        }
+    }
+
+    // ==========================================================================================================
+    // Creating and removing fences
+
+    pub fn create_fence(&self, title: &str, portal: Option<String>) -> Option<Rc<Fence>> {
+        let s = shell::system_scale();
+        let area = shell::primary_work_area();
+        let offset = layout::px(34, s) * (self.fences.borrow().len() as i32 % 8);
+        let width = layout::px(320, s);
+        let height = layout::px(240, s);
+        let data = FenceData {
+            title: title.to_string(),
+            portal_path: portal,
+            x: area.left + layout::px(80, s) + offset,
+            y: area.top + layout::px(80, s) + offset,
+            width,
+            height,
+            ..FenceData::default()
+        };
+        let fence = self.open_fence(data);
+        self.request_save();
+        fence
+    }
+
+    pub fn create_portal(&self) {
+        let Some(folder) = shell::pick_folder(self.msg_hwnd, "Choose a folder to show in a portal fence") else { return };
+        let name = std::path::Path::new(&folder)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| folder.clone());
+        self.create_fence(&name, Some(folder));
+    }
+
+    pub fn remove_fence(&self, fence: &Rc<Fence>) {
+        let held: Vec<String> = if fence.is_portal() { Vec::new() } else { fence.data.borrow().items.clone() };
+        self.fences.borrow_mut().retain(|f| !Rc::ptr_eq(f, fence));
+        fence.destroy();
+        for path in held {
+            self.discard_if_unused(&path);
+        }
+        self.request_save();
+    }
+
+    /// Moves items between fences. The shortcut copies travel with them, so they are not discarded.
+    pub fn transfer_items(&self, source: isize, target: &Rc<Fence>, paths: Vec<String>, index: usize) {
+        target.add_paths(&paths, Some(index));
+        let src = self.fences.borrow().iter().find(|f| f.hwnd().0 as isize == source).cloned();
+        if let Some(src) = src {
+            if !src.is_portal() {
+                src.remove_paths(&paths, false);
+            }
+        }
+    }
+
+    /// Discards a stored shortcut copy once no fence refers to it any more (to the Recycle Bin).
+    pub fn discard_if_unused(&self, path: &str) {
+        let lower = path.to_lowercase();
+        let in_use = self.fences.borrow().iter().any(|f| {
+            let d = f.data.borrow();
+            d.portal_path.is_none() && d.items.iter().any(|p| p.to_lowercase() == lower)
+        });
+        if !in_use {
+            self.links.discard(path);
+        }
+    }
+
+    /// One-time upgrade for fences saved before shortcuts were copied: any shortcut a fence still points at
+    /// outside Corral's store is copied in now, while the original exists. Safe to run on every start.
+    fn adopt_existing_shortcuts(&self) {
+        let mut changed = false;
+        let mut cfg = self.config.borrow_mut();
+        for fence in cfg.fences.iter_mut().filter(|f| f.portal_path.is_none()) {
+            let mut adopted: Vec<String> = Vec::new();
+            let mut fence_changed = false;
+            for item in &fence.items {
+                let kept = self.links.adopt(item, &adopted);
+                if !kept.eq_ignore_ascii_case(item) {
+                    fence_changed = true;
+                }
+                if adopted.iter().any(|a| a.eq_ignore_ascii_case(&kept)) {
+                    fence_changed = true; // collapsed a duplicate
+                } else {
+                    adopted.push(kept);
+                }
+            }
+            if fence_changed {
+                fence.items = adopted;
+                changed = true;
+            }
+        }
+        drop(cfg);
+        if changed {
+            self.request_save();
+        }
+    }
+
+    // ==========================================================================================================
+    // Settings
+
+    pub fn set_locked(&self, v: bool) {
+        self.config.borrow_mut().locked = v;
+        self.request_save();
+    }
+
+    pub fn set_snap(&self, v: bool) {
+        self.config.borrow_mut().snap_to_edges = v;
+        self.request_save();
+    }
+
+    pub fn set_peek(&self, v: bool) {
+        self.config.borrow_mut().peek_on_hover = v;
+        self.request_save();
+    }
+
+    pub fn set_opacity(&self, percent: i32) {
+        self.config.borrow_mut().opacity = percent;
+        self.refresh_backdrops();
+        self.request_save();
+    }
+
+    pub fn set_default_tint(&self, hex: &str) {
+        self.config.borrow_mut().tint = hex.to_string();
+        self.refresh_backdrops();
+        self.request_save();
+    }
+
+    pub fn set_fence_tint(&self, fence: &Fence, hex: Option<String>) {
+        fence.data.borrow_mut().tint = hex;
+        fence.apply_backdrop();
+        fence.render();
+        self.request_save();
+    }
+
+    fn refresh_backdrops(&self) {
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in fences {
+            f.apply_backdrop();
+            f.render();
+        }
+    }
+
+    pub fn set_double_click_mode(&self, mode: DoubleClickMode) {
+        self.config.borrow_mut().double_click_action = Some(mode);
+        self.request_save();
+    }
+
+    // ==========================================================================================================
+    // Desktop icons and fence visibility
+
+    fn apply_desktop_icons(&self) {
+        let hide_setting = self.config.borrow().hide_desktop_icons;
+        crate::desktop::set_icons_visible(!self.model.get().icons_hidden(hide_setting));
+    }
+
+    pub fn set_hide_icons(&self, hidden: bool) {
+        self.config.borrow_mut().hide_desktop_icons = hidden;
+        self.apply_desktop_icons();
+        self.request_save();
+    }
+
+    fn show_fences(&self, visible: bool) {
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in fences {
+            f.set_visible(visible);
+        }
+    }
+
+    /// Hide or show every fence (the tray commands). They never hide the real icons themselves.
+    pub fn toggle_fences_visible(&self) {
+        let mut m = self.model.get();
+        m.toggle_fences(false);
+        self.model.set(m);
+        self.show_fences(m.fences_visible);
+        self.apply_desktop_icons();
+    }
+
+    /// A double-click landed on empty desktop. Shift always means "icons only".
+    pub fn on_desktop_double_click(&self, shift: bool) {
+        let mode = self.config.borrow().double_click_mode();
+        let mut hide = self.config.borrow().hide_desktop_icons;
+        let mut m = self.model.get();
+        let was_visible = m.fences_visible;
+        let changed = m.on_double_click(shift, mode, &mut hide);
+        self.model.set(m);
+        if changed {
+            self.config.borrow_mut().hide_desktop_icons = hide;
+            self.request_save();
+        }
+        if m.fences_visible != was_visible {
+            self.show_fences(m.fences_visible);
+        }
+        self.apply_desktop_icons();
+    }
+
+    // ==========================================================================================================
+    // Layout helpers
+
+    /// Snaps a proposed rectangle to the screen edges and neighbouring fences.
+    pub fn snap_rect(&self, hwnd: HWND, r: Rect, mode: DragMode, scale: f32) -> Rect {
+        let others: Vec<Rect> = self
+            .fences
+            .borrow()
+            .iter()
+            .filter(|f| f.hwnd() != hwnd && unsafe { IsWindowVisible(f.hwnd()) }.as_bool())
+            .map(|f| f.rect())
+            .collect();
+        layout::snap(r, mode, &others, shell::work_area_for(r), scale)
+    }
+
+    /// Pulls any fence that is off every monitor (an unplugged display) back onto the primary one.
+    pub fn keep_on_screen(&self) {
+        let works = shell::all_work_areas();
+        if works.is_empty() {
+            return;
+        }
+        let primary = shell::primary_work_area();
+        let s = shell::system_scale();
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in fences {
+            let r = f.rect();
+            if !works.iter().any(|w| w.intersects(&r)) {
+                f.move_to(primary.left + layout::px(60, s), primary.top + layout::px(60, s));
+            }
+        }
+    }
+
+    // ==========================================================================================================
+    // Organize desktop
+
+    /// Items on the desktop that are not already in a fence.
+    pub fn desktop_entries(&self) -> Vec<(String, bool)> {
+        let held: HashSet<String> = self
+            .fences
+            .borrow()
+            .iter()
+            .filter(|f| !f.is_portal())
+            .flat_map(|f| f.data.borrow().items.clone())
+            .map(|p| p.to_lowercase())
+            .collect();
+        shell::desktop_entries(&held)
+    }
+
+    /// Creates category fences from the desktop contents. Shortcuts are copied into Corral's store; other files
+    /// and folders are referenced. Nothing on the desktop is moved or deleted. Returns how many items were placed.
+    pub fn organize_desktop(&self, entries: Vec<(String, bool)>) -> usize {
+        let total = entries.len();
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        for title in layout::CATEGORY_ORDER {
+            let mut originals: Vec<String> = entries
+                .iter()
+                .filter(|(p, is_dir)| layout::categorise(p, *is_dir) == title)
+                .map(|(p, _)| p.clone())
+                .collect();
+            originals.sort_by_key(|p| shell::display_name(p).to_lowercase());
+            let mut kept: Vec<String> = Vec::new();
+            for src in originals {
+                let adopted = self.links.adopt(&src, &kept);
+                if !kept.iter().any(|k| k.eq_ignore_ascii_case(&adopted)) {
+                    kept.push(adopted);
+                }
+            }
+            groups.push((title.to_string(), kept));
+        }
+
+        let plan = layout::plan_organize(groups, shell::system_scale(), shell::primary_work_area());
+        for p in plan {
+            self.open_fence(FenceData {
+                title: p.title,
+                x: p.x,
+                y: p.y,
+                width: p.w,
+                height: p.h,
+                items: p.items,
+                ..FenceData::default()
+            });
+        }
+        self.request_save();
+        total
+    }
+}
