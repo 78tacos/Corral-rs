@@ -2,7 +2,7 @@
 //! background threads) and the tray menu.
 
 use crate::app::{app, try_app, COLOR_PRESETS, TIMER_SAVE};
-use crate::config::DoubleClickMode;
+use crate::config::{BlurMode, DoubleClickMode};
 use crate::desktop::WM_APP_DESKTOP_CLICK;
 use crate::icons::WM_APP_ICON;
 use crate::menu::Menu;
@@ -36,6 +36,9 @@ const T_DBL_FENCES: u32 = 111;
 const T_DBL_ICONS: u32 = 112;
 const T_DBL_BOTH: u32 = 113;
 const T_OPACITY_BASE: u32 = 120; // + index
+const T_BLUR_OFF: u32 = 130;
+const T_BLUR_SOFT: u32 = 131;
+const T_BLUR_FROSTED: u32 = 132;
 const T_COLOR_BASE: u32 = 140; // + preset index
 const T_COLOR_CUSTOM: u32 = 151;
 const T_STARTUP: u32 = 160;
@@ -173,9 +176,9 @@ pub fn quit(hwnd: HWND) {
 
 fn show_menu(hwnd: HWND) {
     let app = app();
-    let (hide_icons, locked, snap, peek, mode, opacity, tint) = {
+    let (hide_icons, locked, snap, peek, mode, opacity, tint, blur) = {
         let c = app.config.borrow();
-        (c.hide_desktop_icons, c.locked, c.snap_to_edges, c.peek_on_hover, c.double_click_mode(), c.opacity, c.tint.clone())
+        (c.hide_desktop_icons, c.locked, c.snap_to_edges, c.peek_on_hover, c.double_click_mode(), c.opacity, c.tint.clone(), c.blur)
     };
     let fences_visible = app.model.get().fences_visible;
 
@@ -201,6 +204,12 @@ fn show_menu(hwnd: HWND) {
     m.item(T_PEEK, "Peek when rolled up", peek, true);
 
     let mut bg = Menu::new();
+    bg.item(0, "Blur behind the icons", false, false);
+    bg.item(T_BLUR_OFF, "None (clear glass)", blur == BlurMode::Off, true);
+    bg.item(T_BLUR_SOFT, "Soft blur", blur == BlurMode::Soft, true);
+    bg.item(T_BLUR_FROSTED, "Frosted (acrylic)", blur == BlurMode::Frosted, true);
+    bg.separator();
+    bg.item(0, "How much color covers it", false, false);
     for (i, (label, value)) in OPACITY_LEVELS.iter().enumerate() {
         bg.item(T_OPACITY_BASE + i as u32, label, (opacity - value).abs() < 8, true);
     }
@@ -261,6 +270,9 @@ fn handle_command(hwnd: HWND, id: u32) {
         T_DBL_FENCES => app.set_double_click_mode(DoubleClickMode::Fences),
         T_DBL_ICONS => app.set_double_click_mode(DoubleClickMode::Icons),
         T_DBL_BOTH => app.set_double_click_mode(DoubleClickMode::Both),
+        T_BLUR_OFF => app.set_blur(BlurMode::Off),
+        T_BLUR_SOFT => app.set_blur(BlurMode::Soft),
+        T_BLUR_FROSTED => app.set_blur(BlurMode::Frosted),
         i if (T_OPACITY_BASE..T_OPACITY_BASE + OPACITY_LEVELS.len() as u32).contains(&i) => {
             app.set_opacity(OPACITY_LEVELS[(i - T_OPACITY_BASE) as usize].1);
         }

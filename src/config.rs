@@ -19,6 +19,18 @@ pub enum DoubleClickMode {
     Both,
 }
 
+/// How the desktop shows through a fence.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BlurMode {
+    /// Plain tinted glass, nothing blurred.
+    Off,
+    /// The lighter classic blur-behind.
+    Soft,
+    /// Windows acrylic (blur plus a little grain).
+    #[default]
+    Frosted,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct FenceData {
@@ -80,6 +92,8 @@ pub struct AppConfig {
     pub double_click_hides_icons: Option<bool>,
     /// Tint strength over the blur, 0-100.
     pub opacity: i32,
+    /// How the desktop behind a fence is blurred.
+    pub blur: BlurMode,
     pub tint: String,
     pub fences: Vec<FenceData>,
 }
@@ -95,6 +109,7 @@ impl Default for AppConfig {
             double_click_desktop: None,
             double_click_hides_icons: None,
             opacity: 55,
+            blur: BlurMode::Frosted,
             tint: "#12141A".to_string(),
             fences: Vec::new(),
         }
@@ -239,6 +254,16 @@ mod tests {
         assert_eq!(c.opacity, 40);
         let store = ConfigStore::new(Some(temp_dir("nofile").join("config.json")));
         assert_eq!(store.load().double_click_action, Some(DoubleClickMode::Fences));
+    }
+
+    #[test]
+    fn blur_defaults_to_frosted_and_round_trips() {
+        let (c, _) = load_from(r#"{"Opacity":40}"#);
+        assert_eq!(c.blur, BlurMode::Frosted);
+        let (c, _) = load_from(r#"{"Blur":"Off"}"#);
+        assert_eq!(c.blur, BlurMode::Off);
+        let json = serde_json::to_string(&AppConfig { blur: BlurMode::Soft, ..AppConfig::default() }).unwrap();
+        assert!(json.contains(r#""Blur":"Soft""#));
     }
 
     #[test]

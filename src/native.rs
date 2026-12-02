@@ -28,7 +28,7 @@ type SetWindowCompositionAttributeFn = unsafe extern "system" fn(HWND, *mut Wind
 
 /// Gives the window rounded corners, no DWM border, and an acrylic (blurred, tinted) backdrop.
 /// `alpha` is how strongly the tint covers the blur. Quietly does less on Windows builds that lack a piece.
-pub fn apply_glass(hwnd: HWND, r: u8, g: u8, b: u8, alpha: u8) {
+pub fn apply_glass(hwnd: HWND, r: u8, g: u8, b: u8, alpha: u8, blur: crate::config::BlurMode) {
     unsafe {
         let round: i32 = 2; // DWMWCP_ROUND
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(33), &round as *const _ as *const c_void, 4);
@@ -41,7 +41,11 @@ pub fn apply_glass(hwnd: HWND, r: u8, g: u8, b: u8, alpha: u8) {
         let Some(proc) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return };
         let set: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
         let mut policy = AccentPolicy {
-            state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            state: match blur {
+                crate::config::BlurMode::Off => 0,    // ACCENT_DISABLED: the fence paints its own tint
+                crate::config::BlurMode::Soft => 3,   // ACCENT_ENABLE_BLURBEHIND
+                crate::config::BlurMode::Frosted => 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            },
             flags: 0,
             gradient: ((alpha as i32) << 24) | ((b as i32) << 16) | ((g as i32) << 8) | r as i32,
             animation: 0,

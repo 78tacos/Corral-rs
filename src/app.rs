@@ -291,6 +291,12 @@ impl App {
         self.request_save();
     }
 
+    pub fn set_blur(&self, mode: crate::config::BlurMode) {
+        self.config.borrow_mut().blur = mode;
+        self.refresh_backdrops();
+        self.request_save();
+    }
+
     pub fn set_default_tint(&self, hex: &str) {
         self.config.borrow_mut().tint = hex.to_string();
         self.refresh_backdrops();

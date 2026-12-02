@@ -2,6 +2,12 @@
 
 All notable changes to Corral. The version number lives in `Cargo.toml`.
 
+## Unreleased
+
+- **Blur choice.** Tray menu -> Background now has a *Blur behind the icons* setting: None (clear glass), Soft blur
+  or Frosted (acrylic, the previous look and still the default). The tint-strength presets are unchanged. Stored as
+  `Blur` in `config.json`; older files and the .NET version are unaffected.
+
 ## 2.0.0
 
 **A complete rewrite in Rust.** Corral 2.0 does everything the .NET 1.x series did, with the same look, the same

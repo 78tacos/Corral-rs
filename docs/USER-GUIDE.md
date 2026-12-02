@@ -184,7 +184,19 @@ Windows color picker. Choose **Default** to go back to the shared color.
 **Shared default.** Tray menu -> **Default color** sets the color for every fence that does not have its own.
 (New fences use the default. Graphite is the factory setting.)
 
-**Transparency.** Tray menu -> **Background** controls how strongly the tint covers the blur, for *all* fences:
+**Blur.** Tray menu -> **Background** -> *Blur behind the icons* chooses how the desktop shows through, for *all* fences:
+
+| Setting | Look |
+|---|---|
+| None (clear glass) | No blur at all: the desktop is visible, sharp, through the tinted glass |
+| Soft blur | Windows' lighter blur-behind |
+| Frosted (acrylic) | Windows acrylic, blurred with a little grain (default) |
+
+Windows decides how wide the blur is, so there is no slider for the blur radius itself; the three modes plus the
+tint strength below are the range it allows.
+
+**Transparency.** The same menu's tint strength controls how strongly the color covers the blur (or, with blur off,
+the desktop), for *all* fences:
 
 | Setting | Tint strength |
 |---|---|
@@ -309,7 +321,7 @@ Some examples. Say you normally keep the icons hidden and use fences:
 | Snap to edges | Fences snap to screen edges and each other |
 | Double-click on the desktop | What a plain double-click on empty desktop does: Do nothing / Hide-show fences / Hide-show desktop icons / Hide-show both. Shift + double-click always toggles the icons only |
 | Peek when rolled up | Rolled-up fences open while hovered |
-| Background | Glass / Light / Medium / Heavy / Solid transparency |
+| Background | Blur (None / Soft / Frosted) and Glass / Light / Medium / Heavy / Solid tint strength |
 | Default color | Color for fences without their own; ten presets or Custom... |
 | Start with Windows | Run Corral when you sign in |
 | Open settings folder | Opens the folder holding your settings and log |

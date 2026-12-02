@@ -286,6 +286,7 @@ are ignored; missing ones take the defaults below. The shape is identical to the
 | `SnapToEdges` | bool | `true` | Snap to work-area edges and other fences |
 | `PeekOnHover` | bool | `true` | Rolled-up fences open while hovered |
 | `DoubleClickAction` | string | `"Fences"` | What a plain double-click on empty desktop does: `"Off"`, `"Fences"`, `"Icons"` or `"Both"`. Shift + double-click always toggles the icons only, unless this is `"Off"` |
+| `Blur` | string | `"Frosted"` | `"Off"` (the fence paints its own tint, no system backdrop), `"Soft"` (`ACCENT_ENABLE_BLURBEHIND`) or `"Frosted"` (acrylic). The blur radius is fixed by Windows |
 | `Opacity` | int 0-100 | `55` | Tint strength over the blur (menu presets: 25, 40, 55, 75, 95) |
 | `Tint` | string `#RRGGBB` | `#12141A` | Default fence colour |
 | `Fences` | array | `[]` | The fences, in creation order |

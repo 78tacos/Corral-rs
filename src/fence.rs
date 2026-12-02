@@ -228,7 +228,7 @@ impl Fence {
         let hex = self.data.borrow().tint.clone().unwrap_or_else(|| cfg.tint.clone());
         let (r, g, b) = crate::util::parse_hex_color(&hex).unwrap_or((0x12, 0x14, 0x1A));
         let alpha = (cfg.opacity.clamp(0, 100) * 255 / 100) as u8;
-        crate::native::apply_glass(self.hwnd.get(), r, g, b, alpha);
+        crate::native::apply_glass(self.hwnd.get(), r, g, b, alpha, cfg.blur);
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -278,6 +278,14 @@ impl Fence {
         let data = self.data.borrow();
         let s = ui.scale;
         let (wf, hf) = (w as f32, h as f32);
+
+        // With the system blur off there is no backdrop to tint, so paint the tint ourselves.
+        if app.config.borrow().blur == crate::config::BlurMode::Off {
+            let cfg = app.config.borrow();
+            let hex = data.tint.clone().unwrap_or_else(|| cfg.tint.clone());
+            let (r, g, b) = crate::util::parse_hex_color(&hex).unwrap_or((0x12, 0x14, 0x1A));
+            p.fill_round(rf(0.5, 0.5, wf - 0.5, hf - 0.5), 8.0 * s, Color::rgba(r, g, b, cfg.opacity.clamp(0, 100) as f32 / 100.0));
+        }
 
         // frame and title strip
         p.stroke_round(rf(0.5, 0.5, wf - 0.5, hf - 0.5), 8.0 * s, 1.0, Color::white(0.18));
