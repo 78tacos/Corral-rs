@@ -2,12 +2,6 @@
 
 All notable changes to Corral. The version number lives in `Cargo.toml`.
 
-## Unreleased
-
-- **Blur choice.** Tray menu -> Background now has a *Blur behind the icons* setting: None (clear glass), Soft blur
-  or Frosted (acrylic, the previous look and still the default). The tint-strength presets are unchanged. Stored as
-  `Blur` in `config.json`; older files and the .NET version are unaffected.
-
 ## 2.0.0
 
 **A complete rewrite in Rust.** Corral 2.0 does everything the .NET 1.x series did, with the same look, the same
@@ -20,6 +14,9 @@ What changes for you:
   shortcuts copied into Corral's own store, folder portals that follow their folder live, snapping, roll-up with
   peek, scrolling, rename, icon sizes, Organize desktop, hiding the desktop icons, the desktop double-click and
   Shift + double-click gestures, tray menu, start with Windows.
+- **Blur choice (new).** Tray menu -> Background has a *Blur behind the icons* setting: None (clear glass), Soft blur
+  or Frosted (acrylic, the previous look and still the default). The tint-strength presets are unchanged. Stored as
+  `Blur` in `config.json`; older files and the .NET version are unaffected.
 - **Compatible.** Reads and writes the same `%APPDATA%\Corral\config.json` (including upgrading the old
   double-click booleans) and `Links` folder, and uses the same single-instance and `--quit` handshake, so the
   installer closes a running 1.x cleanly.
