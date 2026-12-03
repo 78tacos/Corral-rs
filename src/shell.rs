@@ -180,12 +180,24 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
     }
 }
 
+/// The user's desktop folder first, then the shared (all users) one.
+pub fn desktop_folders() -> Vec<PathBuf> {
+    [known_folder(&FOLDERID_Desktop), known_folder(&FOLDERID_PublicDesktop)].into_iter().flatten().collect()
+}
+
+/// `%LOCALAPPDATA%` (machine-local, never roamed or synced), falling back to the roaming folder.
+pub fn local_app_data() -> PathBuf {
+    known_folder(&FOLDERID_LocalAppData)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// Everything on the user's and the shared desktop, as (path, is_folder). Skips hidden and system entries,
 /// `desktop.ini`, and anything whose lower-cased path is in `skip`.
 pub fn desktop_entries(skip: &HashSet<String>) -> Vec<(String, bool)> {
     const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
     let mut out = Vec::new();
-    for folder in [known_folder(&FOLDERID_Desktop), known_folder(&FOLDERID_PublicDesktop)].into_iter().flatten() {
+    for folder in desktop_folders() {
         let Ok(rd) = std::fs::read_dir(&folder) else { continue };
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };

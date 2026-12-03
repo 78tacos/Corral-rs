@@ -32,7 +32,7 @@ Contents
 **Requirements:** Windows 10 or 11 (64-bit). Nothing else needs to be installed: Corral is a single small
 native program (about half a megabyte) with no runtime or framework to download.
 
-1. Run `Corral-Setup-2.0.0.exe`.
+1. Run `Corral-Setup-2.1.0.exe`.
 2. Choose a folder (the default, `%LOCALAPPDATA%\Programs\Corral`, needs no administrator rights), then decide
    whether Corral should **start when you sign in to Windows**. This is on by default.
 3. Click **Install**, and leave **Launch Corral now** ticked.
@@ -83,13 +83,21 @@ The first time it runs, Corral creates one empty fence called "My Fence".
 **Drag and drop** (the main way). Drag any file, folder or shortcut from Explorer, the desktop, or another
 program onto a fence. A fence shows "Drop files, folders or shortcuts here" while it is empty.
 
-- **Shortcuts are copied.** A shortcut (`.lnk`, `.url` or `.appref-ms`) is copied into Corral's own folder
-  (`%APPDATA%\Corral\Links`) and the fence uses that copy. The fence no longer depends on the original, so you
-  can **delete the shortcut from the desktop** and the fence keeps working. The original is never moved or
-  changed by Corral; deleting it is up to you.
-- **Files and folders are referenced, not copied.** A real file or folder is large and a second copy would drift
-  from the original, so the fence points at it where it lives. If you delete or move that file, the fence entry
-  goes blank, as it would for any shortcut to it.
+- **Things from the desktop are moved in.** Anything you drag off your desktop (your own desktop or the shared
+  one) is **moved** into Corral's own folder, `%LOCALAPPDATA%\Corral\Files`, and the fence uses it there. On the
+  same drive that is an instant rename, so even a huge file or folder arrives immediately, and your desktop ends
+  up clean. Hold **Ctrl** while dropping to *copy* it in instead and leave the original on the desktop. If the
+  move is not possible (the file is open, or it is on the shared desktop and you are not an administrator),
+  Corral falls back to the old behavior below and the original stays where it is. Across drives, Corral copies and
+  then sends the original to the Recycle Bin, so nothing is ever lost.
+- **Shortcuts from anywhere else are copied.** A shortcut (`.lnk`, `.url` or `.appref-ms`) dragged in from
+  somewhere other than the desktop is copied into `%APPDATA%\Corral\Links` and the fence uses that copy, so
+  deleting the original does not break the fence. The original is never moved or changed.
+- **Other files and folders from elsewhere are referenced.** A file dragged in from, say, Downloads or
+  Documents is not moved: the fence points at it where it lives. If you delete or move it, the fence entry goes
+  blank, as it would for any shortcut to it.
+- A desktop item that another fence already points at is not moved again (that would break the other fence); it
+  is just added by reference.
 - The same shortcut will not be added twice to one fence. (Two shortcuts that merely have the same name and
   target but were created separately count as different items.)
 - You can drop several things at once.
@@ -112,7 +120,7 @@ after it. Drop on empty space to append.
 | Click empty space | Clears the selection |
 | Drag within a fence | Reorders the selected items |
 | Drag to another fence | Moves them there (they are removed from the first fence) |
-| Drag to Explorer or another program | **Copies** or links the real file (never moves it) |
+| Drag onto the desktop, into an Explorer folder or onto the Recycle Bin | For files Corral moved in: **moves** the file there (Windows decides copy or move as usual, hold Shift to force a move, Ctrl to copy). For anything the fence only points at: copies or links, never moves |
 | Hover | Shows the full path in a tooltip |
 
 ### Item right-click menu
@@ -123,7 +131,8 @@ after it. Drop on empty space to append.
 | **Run as administrator** | One item at a time. Windows asks for confirmation (UAC). If you cancel, nothing happens |
 | **Open file location** | Opens Explorer with the item highlighted. For a shortcut this is the folder of the program or file it points to, as in Explorer |
 | **Properties** | The standard Windows properties dialog. One item at a time |
-| **Remove from fence** | Takes it out of the fence. If it was a shortcut, Corral's private copy goes to the **Recycle Bin** (you can restore it from there); a file or folder it pointed to is never touched. Not shown in folder portals |
+| **Move back to desktop** | Shown when every selected item is a file Corral moved in. Moves it back onto your desktop (under a free name if one with the same name is already there) and takes it out of the fence |
+| **Remove from fence** | Shown otherwise. Takes it out of the fence. If it was a shortcut copy, Corral's private copy goes to the **Recycle Bin** (you can restore it from there); a file or folder it pointed to is never touched. Not shown in folder portals |
 
 ### Sorting and icon size
 
@@ -252,11 +261,12 @@ system files and anything already in a fence, and creates one fence per category
 Fences are only created for categories that have something in them. Items inside each fence are sorted by
 name, and the fences are laid out left to right in rows starting at the top-left of your main screen.
 
-Before it does anything, Corral shows how many items it found and asks you to confirm. Shortcuts are
-**copied** into Corral (see [section 3](#3-putting-things-in-a-fence)), so once the fences are set up you can
-safely delete the originals from the desktop. Real files and folders stay where they are and the fences point to
-them. Nothing on your desktop is moved or deleted by Corral. To avoid seeing everything twice, Corral then turns
-on **Hide desktop icons** (see below), which you can switch off again from the tray menu.
+Before it does anything, Corral shows how many items it found and asks you to confirm. The items are then
+**moved** off the desktop into Corral's own folder (see [section 3](#3-putting-things-in-a-fence)), so your
+desktop ends up empty; anything that cannot be moved (for example an item on the shared desktop that needs
+administrator rights) stays where it is and the fence points to it. You can drag any item back out onto the
+desktop at any time. Corral then turns on **Hide desktop icons** (see below), which you can switch off again from
+the tray menu, so you are not left looking at an empty desktop plus hidden icons.
 
 ---
 
@@ -350,14 +360,17 @@ Some examples. Say you normally keep the icons hidden and use fences:
 |---|---|
 | Program | `%LOCALAPPDATA%\Programs\Corral` (or the folder you chose) |
 | Fences and settings | `%APPDATA%\Corral\config.json` |
-| Copies of the shortcuts in your fences | `%APPDATA%\Corral\Links\` |
+| Copies of shortcuts dragged in from outside the desktop | `%APPDATA%\Corral\Links\` |
+| Files and folders moved into fences | `%LOCALAPPDATA%\Corral\Files\` (tray menu -> **Open folder of moved files**; change it with `FilesFolder` in `config.json`) |
 | Error log | `%APPDATA%\Corral\corral.log` |
 | Start-at-sign-in entry | Registry: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Corral` |
 
 Paste `%APPDATA%\Corral` into Explorer's address bar, or use tray menu -> **Open settings folder**.
 
-**Back up or move your setup** by copying `config.json` **and the `Links` folder** to the same place on the other
-PC while Corral is not running. (The config points at the copies in `Links`, so it needs both.) Items that are
+**Back up or move your setup** by copying `config.json` **and the `Links` and `Files` folders** (see the table
+above for where each lives) while Corral is not running. (The config points at the copies in them, so it needs all of them.)
+**Your moved files are only in the `Files` folder**, so include it in your backups, and note that uninstalling
+Corral does not delete it. Items that are
 real files or folders will only show on the other PC if they exist at the same paths there. Fence positions are stored in screen pixels, so a different resolution may need a little rearranging.
 
 **Start over** by closing Corral (tray -> Exit), renaming or deleting `config.json`, and starting Corral again.
@@ -390,8 +403,8 @@ fences and settings. The default, **No**, keeps them in case you reinstall.
 **Scripted installs** (for IT): the installer accepts the standard Inno Setup switches.
 
 ```
-Corral-Setup-2.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-Corral-Setup-2.0.0.exe /VERYSILENT /DIR="C:\Tools\Corral" /TASKS=startup
+Corral-Setup-2.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+Corral-Setup-2.1.0.exe /VERYSILENT /DIR="C:\Tools\Corral" /TASKS=startup
 ```
 
 `/TASKS=startup` turns on start-at-sign-in; `/TASKS=""` turns it off. Silent installs do not launch Corral.
@@ -449,21 +462,27 @@ Some security or remote-control software that blocks system-wide mouse hooks can
 tray icon double-click instead.
 
 **Dragging out to Explorer only copies.**
-That is deliberate, so a stray drop cannot move your real files. Hold Alt while dropping to create a shortcut
-instead.
+That is deliberate for anything the fence merely *points at* (a file from Downloads, say), so a stray drop cannot
+move your own files. Files Corral moved in can be moved back out: drop them on the desktop or an Explorer folder
+on the same drive, or hold Shift to force a move to another drive.
 
 ---
 
 ## 14. Safety and privacy
 
-- Corral never moves, renames or deletes the files and shortcuts you own. Shortcuts you add to a fence are
-  **copied** into `%APPDATA%\Corral\Links`; real files and folders are only **pointed at**.
-- Dragging items out of a fence offers **Copy** or **Link** only.
-- **Remove from fence** and **Remove this fence** send Corral's own shortcut copies to the **Recycle Bin**
-  (restorable), and never touch the files and folders your fences point at.
+- Corral moves only what you drag off the **desktop** into a fence (or let *Organize desktop* sort), and only
+  into its own folder, `%LOCALAPPDATA%\Corral\Files`. It never deletes your files: a cross-drive move sends the
+  original to the Recycle Bin, and it never renames anything. Anything dragged in from anywhere else is only
+  **pointed at** (shortcuts are **copied** into `%APPDATA%\Corral\Links`).
+- Dragging items out of a fence offers **Move**, **Copy** and **Link** only when every dragged item is a file
+  Corral moved in; for anything else it offers **Copy** and **Link** only.
+- **Remove from fence** and **Move back to desktop** put moved files back on your desktop. **Remove this fence**
+  does the same for its files and sends Corral's own shortcut copies to the **Recycle Bin** (restorable); it never
+  touches the files and folders your fences only point at. If a file cannot be put back, Corral tells you where
+  it is and keeps it safe.
 - Hidden desktop icons are restored on a normal exit, on an unhandled error, and by the installer or
   uninstaller. (If the process is force-killed from Task Manager it cannot clean up; see Troubleshooting.)
 - Corral makes no network connections and sends nothing anywhere. It has no accounts and no telemetry.
 - To react to a desktop double-click, Corral installs a system-wide mouse hook. It only looks at *where* you
   clicked and *when*; it does not record keystrokes or the content of anything.
-- Everything it saves is in `%APPDATA%\Corral`.
+- Everything it saves is in `%APPDATA%\Corral`, and the files it moved for you are in `%LOCALAPPDATA%\Corral\Files`.

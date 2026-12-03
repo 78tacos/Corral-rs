@@ -200,12 +200,25 @@ thumbnails), reads the `HBITMAP` into top-down BGRA with `GetDIBits`, treats an 
 and posts `WM_APP_ICON`. `IconService::stop` (called when the app is dropped) ends and joins that thread so the
 process never exits mid-shell-call (this fixed a nondeterministic exit code, see section 9).
 
-**Shortcuts are copied.** Every route that puts a path into a fence (a drop, *Organize desktop*, and the
-one-time upgrade `App::adopt_existing_shortcuts`) goes through `LinkStore::adopt`. For a `.lnk`, `.url` or
+**Desktop items are moved in.** `file_store.rs` (`FileStore`) owns `%LOCALAPPDATA%\Corral\Files` (override:
+`FilesFolder` in the config; with `--config` it defaults to `Files` beside that config so tests never share it).
+`App::take(source, existing, Intake)` decides what a fence keeps for something that arrives: a path already in
+either store is kept; a direct child of the user's or the shared desktop that no fence already holds
+(`App::will_move_in`) is moved in (`Intake::Move`, a rename) or copied in (`Intake::Copy`, Ctrl held); on any error
+it falls back to `LinkStore::adopt` below. `Intake::AsIs` (fence-to-fence transfers) skips all of it, so dragging
+between fences can never move files. A rename that crosses drives (`ERROR_NOT_SAME_DEVICE`) becomes
+`copy_recursive` followed by the Recycle Bin for the original, never a bare delete; a failed copy removes the
+partial result. Items leave the store through `App::release_if_unused` (called by "Remove from fence", "Move back to
+desktop" and *Remove this fence*): a stored file is moved to the desktop under a free name (`give_back`), a
+`Links` copy is recycled, a plain reference is left alone, and a file that cannot be put back stays in the fence
+(or, for a removed fence, in the store) with a message saying where it is.
+
+**Shortcuts are copied.** Everything that is *not* moved in (a drop from outside the desktop, the one-time
+upgrade `App::adopt_existing_shortcuts`, and the fallback above) goes through `LinkStore::adopt`. For a `.lnk`, `.url` or
 `.appref-ms` it returns a private copy in `%APPDATA%\Corral\Links` (reusing an identical copy already in the
 fence, numbering name clashes `Name (2).lnk`, clearing a read-only flag); for anything else, or if copying fails,
 the original path. `FenceData.items` stores the copy, so deleting the original cannot break the fence. Items
-leaving for good go to the Recycle Bin (`SHFileOperationW`, `FOF_ALLOWUNDO`) via `App::discard_if_unused`;
+leaving for good go to the Recycle Bin (`SHFileOperationW`, `FOF_ALLOWUNDO`) via `App::release_if_unused`;
 `App::transfer_items` removes from the source with `discard = false` so copies move with their items. Note that
 two separately created `.lnk` files are never byte-identical (Windows stamps each), so duplicate detection is by
 content of the *same* file, not by name or target.
@@ -215,14 +228,20 @@ content of the *same* file, not by name or target.
 `dnd.rs` uses the `#[implement]` macro for `IDropTarget` and `IDropSource`.
 
 - **In.** Each fence registers a drop target. A drag is accepted if the fence is not a portal and either a drag
-  started in one of our fences (`App.current_drag`) or the data object has `CF_HDROP`. The effect is always
-  `DROPEFFECT_LINK`. On drop, the insertion index comes from `ListLayout::drop_index` (left half of an item
+  started in one of our fences (`App.current_drag`, kind `Internal`) or the data object has `CF_HDROP`, which is
+  classified `Desktop` (at least one path will be moved in) or `Other`. The effect *shown* while dragging is
+  Move (internal and desktop items; Copy with Ctrl) or Link; on drop it is always `DROPEFFECT_MOVE` for internal
+  drags and `DROPEFFECT_LINK` for outside files, because **Corral does the moving itself**: reporting Move for a
+  file we already moved would let the source delete it again, and Link gives it nothing to do. On drop, the insertion index comes from `ListLayout::drop_index` (left half of an item
   inserts before it, right half after, empty space appends). Same-fence drops reorder (`layout::move_within`),
   cross-fence drops transfer, outside files are added.
 - **Out.** After the drag threshold, the selected paths become the shell's own data object
   (`SHParseDisplayName` -> `SHCreateShellItemArrayFromIDLists` -> `BindToHandler(BHID_DataObject)`), so Explorer
-  and other apps understand it, and `DoDragDrop` runs with **`Copy | Link` only. Never `Move`**, so a stray drop
-  can never move the user's real files.
+  and other apps understand it. `DoDragDrop` is offered `Move | Copy | Link` only when every dragged path is in the
+  file store, otherwise **`Copy | Link` only**, so a stray drop can never move the user's own files. Afterwards
+  `Fence::forget_moved_away` drops any stored file that no longer exists (Explorer moved it to the desktop or the
+  Recycle Bin); we never delete anything ourselves, even when a target reports Move, so a target that merely
+  copied leaves a harmless duplicate rather than losing data.
 
 ### 4.8 The desktop: hiding icons and detecting double-clicks
 
@@ -287,6 +306,7 @@ are ignored; missing ones take the defaults below. The shape is identical to the
 | `PeekOnHover` | bool | `true` | Rolled-up fences open while hovered |
 | `DoubleClickAction` | string | `"Fences"` | What a plain double-click on empty desktop does: `"Off"`, `"Fences"`, `"Icons"` or `"Both"`. Shift + double-click always toggles the icons only, unless this is `"Off"` |
 | `Blur` | string | `"Frosted"` | `"Off"` (the fence paints its own tint, no system backdrop), `"Soft"` (`ACCENT_ENABLE_BLURBEHIND`) or `"Frosted"` (acrylic). The blur radius is fixed by Windows |
+| `FilesFolder` | string or absent | absent | Where files moved into fences are kept. Default `%LOCALAPPDATA%\Corral\Files` (machine-local on purpose: a roaming profile should not carry big files) |
 | `Opacity` | int 0-100 | `55` | Tint strength over the blur (menu presets: 25, 40, 55, 75, 95) |
 | `Tint` | string `#RRGGBB` | `#12141A` | Default fence colour |
 | `Fences` | array | `[]` | The fences, in creation order |
@@ -317,6 +337,7 @@ Edit the file only while Corral is not running (it rewrites the file on changes 
 | What | Where |
 |---|---|
 | Shortcut copies | `Links\` next to `config.json`; `config.json` points into it, so back them up together |
+| Moved files | `%LOCALAPPDATA%\Corral\Files\` (see `FilesFolder`). The only copy of those files: not touched by the uninstaller |
 | Log | `corral.log` next to `config.json`: failed saves, icon and drag failures, panics |
 | Start with Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Corral` = the quoted exe path |
 
@@ -330,6 +351,7 @@ Nothing in the data formats or process protocol changed, so either build can rep
 |---|---|
 | `%APPDATA%\Corral\config.json` | Same PascalCase keys, string enum `DoubleClickAction`, defaults, legacy-key upgrade. serde is configured to match (`rename_all = "PascalCase"`, `Option` for nulls). |
 | `%APPDATA%\Corral\Links\` | Same shortcut store. |
+| `Files\` store | New in 2.1 (`FilesFolder`). A 1.x build ignores the key and treats those items as ordinary references, so nothing breaks, but it will not know to move them back. |
 | Named mutex `Corral.SingleInstance`, event `Corral.Quit`, `--quit`, `--config` | Identical, so each build can close the other. |
 | Inno Setup `AppId` and `Corral.exe` name | Identical, so installing 2.0 upgrades a 1.x install in place. |
 | Run key value `Corral` | Same. |
@@ -340,13 +362,14 @@ Geometry is physical pixels in both. A file written by 2.0 is readable by 1.x (u
 
 ## 7. Testing
 
-### 6.1 Unit tests: `cargo test` (43)
+### 6.1 Unit tests: `cargo test` (53)
 
 Pure logic is kept out of the Windows code precisely so it can be tested without a desktop:
 
 | Module | What is checked |
 |---|---|
 | `config` | upgrading the old double-click booleans, new setting wins, a real 1.1 file, readable names and no legacy keys on save, every mode round-trips, unknown value -> `.bad` + defaults, UTF-8 BOM, unique ids |
+| `file_store` | what counts as a desktop item (direct children of both desktops only) and as stored, move takes the file off the desktop, folders keep their contents, Ctrl-copy leaves the original, name clashes numbered, give-back under a free name and never overwriting, refusing non-stored items, cross-drive copy recycles the original, a failed copy leaves nothing |
 | `link_store` | copy survives deleting the original, files/folders not copied, missing shortcut kept, stored paths unchanged, same file reused, name collisions numbered, read-only originals, `.url`, look-alike/`..` paths not "stored", discard only touches the store, copy failure falls back, target resolution |
 | `layout` | grid size and wrapping, hit-testing, drop index, scrolling and thumb, DPI scaling, zones, resize minimums, snapping (edges, neighbours with gap, DPI threshold), reordering, de-duplicating inserts, categories, organize plan |
 | `desktop_model` | the exact gesture sequences for every mode (the same tables the live test uses), when the saved setting changes, clean-desktop clearing |
@@ -363,6 +386,7 @@ retrying, because a copy that started a moment ago may not be listening yet) and
 | `smoke.ps1 -Exe <exe> -OutDir <dir>` | Starts the app on a throwaway config (colored fences, a rolled-up one, a portal) and saves a `PrintWindow` PNG per fence. | Briefly stops your Corral. |
 | `interact-test.ps1 -Exe <exe> -WorkDir <dir>` | Roll-up/unroll, move, resize, the right-click menu opens/closes, the **keyboard rename flow**, and **dragging an item from one fence to another** (OLE). 17 checks. | Minimizes your windows, moves and clicks the mouse for about a minute. Keystrokes are sent only after the menu/dialog is confirmed on screen. |
 | `desktop-toggle-test.ps1 -Exe <exe> -WorkDir <dir>` | The desktop double-click and Shift + double-click gestures in all four modes, checking the real icon list and fence windows after each of 18 steps. | Minimizes your windows, moves and clicks the mouse for about a minute. |
+| `files-test.ps1 -Exe <exe> -WorkDir <dir>` | With real Explorer drags and throwaway `corral-livetest-*` files on your desktop: a file and a folder are moved into the fence (gone from the desktop, present in the store), Ctrl copies, moving between fences leaves the store alone, dragging out onto the desktop moves the file back, and the item menu's "Move back to desktop" works; the saved config points at the store. | Minimizes your windows, uses the mouse for about a minute, briefly stops your Corral. Cleans up its desktop files. |
 | `portal-test.ps1 -Exe <exe> -WorkDir <dir>` | A portal follows its folder live (add, delete) and Windows registered a tray icon. | Briefly stops your Corral. |
 | `e2e-copy-test.ps1 -Exe <exe> -WorkDir <dir> [-RealConfig <file>]` | A shortcut in a fence is copied at startup and survives deleting the original and a restart; optional dry run of the upgrade on a *copy* of a real config. | Briefly stops your Corral. Never touches the real config. |
 | `capture.ps1`, `screen-check.ps1` | Helpers: `PrintWindow` capture; photograph the real screen region and click-test a window. | None beyond running a program. |
@@ -384,6 +408,8 @@ pwsh installer\build.ps1 -Test    # -> installer\Output\Corral-Setup-test.exe   
 
 `build.ps1` reads the version from `Cargo.toml`, runs `cargo build --release`, and compiles `Corral.iss` with
 `/DAppVersion=<version>` (and `/DTestBuild` for the test variant).
+
+The version also appears in `resources\corral.rc` (the exe's file and product version); update it together with `Cargo.toml` when you bump the version.
 
 The installer is per-user by default (no admin prompt; the wizard can switch to all users), 64-bit only, has an
 optional "start when I sign in" task that writes the same Run value the app's own menu item writes, and closes a

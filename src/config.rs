@@ -94,6 +94,9 @@ pub struct AppConfig {
     pub opacity: i32,
     /// How the desktop behind a fence is blurred.
     pub blur: BlurMode,
+    /// Where files moved into fences are kept. `None` means `%LOCALAPPDATA%\Corral\Files`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_folder: Option<String>,
     pub tint: String,
     pub fences: Vec<FenceData>,
 }
@@ -110,6 +113,7 @@ impl Default for AppConfig {
             double_click_hides_icons: None,
             opacity: 55,
             blur: BlurMode::Frosted,
+            files_folder: None,
             tint: "#12141A".to_string(),
             fences: Vec::new(),
         }
@@ -139,15 +143,22 @@ impl AppConfig {
 
 pub struct ConfigStore {
     path: PathBuf,
+    custom: bool,
 }
 
 impl ConfigStore {
     pub fn new(path: Option<PathBuf>) -> Self {
+        let custom = path.is_some();
         let path = path.unwrap_or_else(|| {
             let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
             base.join("Corral").join("config.json")
         });
-        ConfigStore { path }
+        ConfigStore { path, custom }
+    }
+
+    /// True when a settings file was named on the command line instead of the normal `%APPDATA%` one.
+    pub fn is_custom(&self) -> bool {
+        self.custom
     }
 
     pub fn directory(&self) -> PathBuf {

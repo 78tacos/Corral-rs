@@ -8,7 +8,7 @@
 
 #define AppExe "Corral.exe"
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.1.0"
 #endif
 
 #ifdef TestBuild
@@ -79,8 +79,9 @@ function CorralRunning: Boolean;
 var
   Code: Integer;
 begin
+  { Full paths: a PATH that lists another `find` first (Git Bash does) must not break the check. }
   Result := Exec(ExpandConstant('{cmd}'),
-    '/C tasklist /FI "IMAGENAME eq {#AppExe}" | find /I "{#AppExe}"',
+    ExpandConstant('/C ""{sys}\tasklist.exe" /FI "IMAGENAME eq {#AppExe}" | "{sys}\find.exe" /I "{#AppExe}""'),
     '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
@@ -103,7 +104,7 @@ begin
 
   { Last resort so the file is not locked; the graceful path above should normally have worked. }
   if CorralRunning then
-    Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -134,7 +135,9 @@ begin
   if DirExists(Data) and (not UninstallSilent) then
   begin
     if MsgBox('Also delete your fences and settings?' + #13#10#13#10 + Data + #13#10#13#10 +
-              'Choose No to keep them in case you reinstall later.',
+              'Files you moved into fences are not deleted: they stay in' + #13#10 +
+              ExpandConstant('{localappdata}\Corral\Files') + #13#10#13#10 +
+              'Choose No to keep your fences and settings in case you reinstall later.',
               mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       DelTree(Data, True, True, True);
   end;

@@ -1,8 +1,13 @@
 //! Drag and drop (OLE). Fences accept files dropped from Explorer and items dragged from other fences, and can
-//! drag their own items out. Dragging out offers Copy and Link only, never Move, so a stray drop can never
-//! move the user's real files.
+//! drag their own items out.
+//!
+//! * Dropping desktop items in *moves* them into Corral's folder (Ctrl copies instead). That move is done here,
+//!   by Corral, so the drop always reports `DROPEFFECT_LINK` back to the source: the source then has nothing
+//!   left to delete or move, and cannot remove the files a second time.
+//! * Dragging out offers Move, Copy and Link only when every dragged item is a file Corral itself holds; items
+//!   that are merely referenced are offered Copy and Link, so a stray drop can never move the user's own files.
 
-use crate::app::{app, DragPayload};
+use crate::app::{app, DragPayload, Intake};
 use crate::fence::Fence;
 use crate::util::{from_wide, wide};
 use std::cell::Cell;
@@ -11,16 +16,29 @@ use windows::core::{implement, Ref, Result, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::*;
-use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 
 // ---- target ---------------------------------------------------------------------------------------------------
 
+/// What is being dragged over a fence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Nothing we take.
+    None,
+    /// Items from one of our own fences.
+    Internal,
+    /// Files that sit on the desktop: they will be moved into Corral's folder.
+    Desktop,
+    /// Files from anywhere else: referenced (shortcuts are copied).
+    Other,
+}
+
 #[implement(IDropTarget)]
 struct DropTarget {
     hwnd: isize,
-    accept: Cell<bool>,
+    kind: Cell<Kind>,
 }
 
 fn hdrop_format() -> FORMATETC {
@@ -59,37 +77,64 @@ impl DropTarget_Impl {
         app().fence_by_hwnd(HWND(self.hwnd as *mut c_void))
     }
 
-    fn decide(&self, data: Option<&IDataObject>) -> bool {
-        let Some(fence) = self.fence() else { return false };
+    fn classify(&self, data: Option<&IDataObject>) -> Kind {
+        let Some(fence) = self.fence() else { return Kind::None };
         if fence.is_portal() {
-            return false; // a portal never changes its folder
+            return Kind::None; // a portal never changes its folder
         }
-        app().current_drag.borrow().is_some() || data.map_or(false, has_files)
+        if app().current_drag.borrow().is_some() {
+            return Kind::Internal;
+        }
+        let Some(data) = data.filter(|d| has_files(d)) else { return Kind::None };
+        let app = app();
+        if paths_in(data).iter().any(|p| app.will_move_in(p)) {
+            Kind::Desktop
+        } else {
+            Kind::Other
+        }
+    }
+
+    /// The effect to show (and, for internal drags, to report). What the source allows is in `allowed`.
+    fn pick(&self, keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> DROPEFFECT {
+        let ctrl = keys.0 & MK_CONTROL.0 != 0;
+        let want = match self.kind.get() {
+            Kind::None => return DROPEFFECT_NONE,
+            Kind::Internal => DROPEFFECT_MOVE,
+            Kind::Desktop if ctrl => DROPEFFECT_COPY,
+            Kind::Desktop => DROPEFFECT_MOVE,
+            Kind::Other => DROPEFFECT_LINK,
+        };
+        if allowed.0 & want.0 != 0 {
+            want
+        } else {
+            DROPEFFECT_LINK
+        }
     }
 }
 
 impl IDropTarget_Impl for DropTarget_Impl {
-    fn DragEnter(&self, pdataobj: Ref<'_, IDataObject>, _keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let accept = self.decide(pdataobj.as_ref());
-        self.accept.set(accept);
-        unsafe { *effect = if accept { DROPEFFECT_LINK } else { DROPEFFECT_NONE } };
+    fn DragEnter(&self, pdataobj: Ref<'_, IDataObject>, keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        self.kind.set(self.classify(pdataobj.as_ref()));
+        unsafe { *effect = self.pick(keys, *effect) };
         Ok(())
     }
 
-    fn DragOver(&self, _keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        unsafe { *effect = if self.accept.get() { DROPEFFECT_LINK } else { DROPEFFECT_NONE } };
+    fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        unsafe { *effect = self.pick(keys, *effect) };
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
-        self.accept.set(false);
+        self.kind.set(Kind::None);
         Ok(())
     }
 
-    fn Drop(&self, pdataobj: Ref<'_, IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+    fn Drop(&self, pdataobj: Ref<'_, IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         unsafe { *effect = DROPEFFECT_NONE };
         let Some(fence) = self.fence() else { return Ok(()) };
-        if !self.decide(pdataobj.as_ref()) {
+        let kind = self.classify(pdataobj.as_ref());
+        self.kind.set(Kind::None);
+        if kind == Kind::None {
             return Ok(());
         }
         let index = fence.drop_index_at_screen(pt.x, pt.y);
@@ -101,15 +146,17 @@ impl IDropTarget_Impl for DropTarget_Impl {
                 app().transfer_items(drag.source, &fence, drag.paths, index);
             }
         } else if let Some(data) = pdataobj.as_ref() {
-            fence.add_paths(&paths_in(data), Some(index));
+            let intake = if keys.0 & MK_CONTROL.0 != 0 { Intake::Copy } else { Intake::Move };
+            fence.add_paths(&paths_in(data), Some(index), intake);
         }
-        unsafe { *effect = DROPEFFECT_LINK };
+        // Whatever moving or copying there was has been done by us; tell the source it has nothing to do.
+        unsafe { *effect = if kind == Kind::Internal { DROPEFFECT_MOVE } else { DROPEFFECT_LINK } };
         Ok(())
     }
 }
 
 pub fn register_drop_target(hwnd: HWND) -> Option<IDropTarget> {
-    let target: IDropTarget = DropTarget { hwnd: hwnd.0 as isize, accept: Cell::new(false) }.into();
+    let target: IDropTarget = DropTarget { hwnd: hwnd.0 as isize, kind: Cell::new(Kind::None) }.into();
     if let Err(e) = unsafe { RegisterDragDrop(hwnd, &target) } {
         crate::config::log(&format!("RegisterDragDrop failed: {e}"));
         return None;
@@ -177,14 +224,19 @@ pub fn start_drag(fence: &Fence, paths: Vec<String>) {
     };
     let source: IDropSource = DropSource.into();
     let app = app();
-    *app.current_drag.borrow_mut() = Some(fence.drag_payload(paths));
+    *app.current_drag.borrow_mut() = Some(fence.drag_payload(paths.clone()));
     let mut effect = DROPEFFECT_NONE;
+    // Files Corral holds may be moved out (to the desktop, Explorer, another fence). Anything merely referenced
+    // is offered Copy and Link only, so a stray drop can never move the user's own files.
+    let all_stored = paths.iter().all(|p| app.files.is_stored(p));
+    let allowed = if all_stored { DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK } else { DROPEFFECT_COPY | DROPEFFECT_LINK };
     unsafe {
-        // Copy|Link only: dragging out to Explorer must never *move* the user's real files.
-        let hr = DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_LINK, &mut effect);
+        let hr = DoDragDrop(&data, &source, allowed, &mut effect);
         if hr.is_err() {
             crate::config::log(&format!("drag failed: {hr:?}"));
         }
     }
     *app.current_drag.borrow_mut() = None;
+    // If the target moved the files away (Explorer, the desktop, the Recycle Bin) they are no longer ours.
+    fence.forget_moved_away(&paths);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "corral"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Desktop fences for Windows: translucent containers that organize desktop shortcuts, files and folders."
 build = "build.rs"

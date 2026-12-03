@@ -1,6 +1,6 @@
 //! One fence: a layered, no-activate, bottom-of-z-order window that draws itself and handles its own mouse input.
 
-use crate::app::{app, DragPayload, COLOR_PRESETS};
+use crate::app::{app, DragPayload, Intake, COLOR_PRESETS};
 use crate::config::{log, FenceData};
 use crate::dnd;
 use crate::layout::{self, DragMode, ListLayout, Zone};
@@ -493,7 +493,7 @@ impl Fence {
         self.render();
     }
 
-    pub fn add_paths(&self, paths: &[String], index: Option<usize>) {
+    pub fn add_paths(&self, paths: &[String], index: Option<usize>, intake: Intake) {
         if self.is_portal() {
             return;
         }
@@ -503,8 +503,9 @@ impl Fence {
         for src in paths.iter().filter(|p| !p.trim().is_empty()) {
             let mut existing = held.clone();
             existing.extend(fresh.iter().cloned());
-            // Shortcuts are copied into Corral's store so deleting the original can't break this fence.
-            fresh.push(app.links.adopt(src, &existing));
+            // Desktop items are moved into Corral's folder and shortcuts copied into its store, so deleting or
+            // moving the original can't break this fence.
+            fresh.push(app.take(src, &existing, intake));
         }
         let added = layout::insert_new(&mut self.data.borrow_mut().items, &fresh, index);
         if added > 0 {
@@ -513,8 +514,8 @@ impl Fence {
         }
     }
 
-    /// `discard` is true when the items are leaving for good, so Corral's private shortcut copies are recycled;
-    /// false when they are only moving to another fence.
+    /// `discard` is true when the items are leaving for good: files Corral moved in go back to the desktop and its
+    /// private shortcut copies are recycled. False when they are only moving to another fence.
     pub fn remove_paths(&self, paths: &[String], discard: bool) {
         if self.is_portal() {
             return;
@@ -523,11 +524,37 @@ impl Fence {
         self.data.borrow_mut().items.retain(|p| !set.contains(&p.to_lowercase()));
         self.reload_items();
         let app = app();
+        let mut stuck: Vec<String> = Vec::new();
         if discard {
             for p in paths {
-                app.discard_if_unused(p);
+                if !app.release_if_unused(p) {
+                    stuck.push(p.clone());
+                }
             }
         }
+        app.request_save();
+        if !stuck.is_empty() {
+            // the file stays safe in Corral's folder, so keep showing it here rather than losing track of it
+            let _ = layout::insert_new(&mut self.data.borrow_mut().items, &stuck, None);
+            self.reload_items();
+            app.warn_stuck(&stuck);
+        }
+    }
+
+    /// After a drag out: stored files that Explorer (or another program) moved away no longer exist, so they
+    /// no longer belong in this fence. Nothing is deleted here; the files are simply somewhere else now.
+    pub fn forget_moved_away(&self, paths: &[String]) {
+        if self.is_portal() {
+            return;
+        }
+        let app = app();
+        let gone: HashSet<String> =
+            paths.iter().filter(|p| app.files.is_stored(p) && !std::path::Path::new(p).exists()).map(|p| p.to_lowercase()).collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.data.borrow_mut().items.retain(|p| !gone.contains(&p.to_lowercase()));
+        self.reload_items();
         app.request_save();
     }
 
@@ -988,7 +1015,16 @@ impl Fence {
         m.item(CMD_PROPERTIES, "Properties", false, single);
         if !self.is_portal() {
             m.separator();
-            let label = if single { "Remove from fence".to_string() } else { format!("Remove {} items from fence", paths.len()) };
+            let app = app();
+            let stored = paths.iter().filter(|p| app.files.is_stored(p)).count();
+            let label = if stored == paths.len() {
+                // everything here is a file Corral moved in: removing it puts it back on the desktop
+                if single { "Move back to desktop".to_string() } else { format!("Move {} items back to desktop", paths.len()) }
+            } else if single {
+                "Remove from fence".to_string()
+            } else {
+                format!("Remove {} items from fence", paths.len())
+            };
             m.item(CMD_REMOVE_ITEMS, &label, false, true);
         }
         let Some(cmd) = self.track(m) else { return };
@@ -1094,7 +1130,7 @@ impl Fence {
             CMD_NEW_PORTAL => app.create_portal(),
             CMD_REMOVE_FENCE => {
                 let text = crate::util::wide(&format!(
-                    "Remove the fence \"{title}\"?\n\nShortcuts stored in this fence go to the Recycle Bin. Files and folders it points to are not touched."
+                    "Remove the fence \"{title}\"?\n\nFiles Corral moved into it go back to your desktop. Shortcut copies it stores go to the Recycle Bin. Files and folders it only points to are not touched."
                 ));
                 let answer = unsafe { MessageBoxW(Some(app.msg_hwnd), PCWSTR(text.as_ptr()), w!("Corral"), MB_OKCANCEL | MB_ICONQUESTION) };
                 if answer == IDOK {

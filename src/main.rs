@@ -12,6 +12,7 @@ mod desktop_model;
 mod dialogs;
 mod dnd;
 mod fence;
+mod file_store;
 mod icons;
 mod layout;
 mod link_store;

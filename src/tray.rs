@@ -43,6 +43,7 @@ const T_COLOR_BASE: u32 = 140; // + preset index
 const T_COLOR_CUSTOM: u32 = 151;
 const T_STARTUP: u32 = 160;
 const T_SETTINGS: u32 = 161;
+const T_FILES: u32 = 163;
 const T_EXIT: u32 = 162;
 
 const OPACITY_LEVELS: [(&str, i32); 5] = [("Glass", 25), ("Light", 40), ("Medium", 55), ("Heavy", 75), ("Solid", 95)];
@@ -226,6 +227,7 @@ fn show_menu(hwnd: HWND) {
 
     m.item(T_STARTUP, "Start with Windows", shell::start_with_windows(), true);
     m.separator();
+    m.item(T_FILES, "Open folder of moved files", false, true);
     m.item(T_SETTINGS, "Open settings folder", false, true);
     m.item(T_EXIT, "Exit", false, true);
 
@@ -287,6 +289,11 @@ fn handle_command(hwnd: HWND, id: u32) {
         }
         T_STARTUP => shell::set_start_with_windows(!shell::start_with_windows()),
         T_SETTINGS => shell::open_folder(&app.store.directory()),
+        T_FILES => {
+            let root = app.files.root().to_path_buf();
+            let _ = std::fs::create_dir_all(&root);
+            shell::open_folder(&root);
+        }
         T_EXIT => quit(hwnd),
         _ => {}
     }
@@ -302,11 +309,13 @@ fn organize(hwnd: HWND) {
     }
     let text = wide(&format!(
         "Create fences for the {} items on your desktop, grouped by type?\n\n\
-         Shortcuts are copied into Corral, so you can delete the originals from the desktop afterwards. \
-         Other files and folders stay where they are and the fences point to them. Nothing on your desktop \
-         is moved or deleted. Desktop icons will be hidden so the fences take their place \
-         (you can turn that off from this menu).",
-        entries.len()
+         The items are moved off the desktop into Corral's own folder ({}), so the desktop ends up empty. \
+         Drag any of them back out onto the desktop or into another fence at any time, or use \
+         \"Move back to desktop\" from an item's menu. Anything that cannot be moved (for example a shared \
+         desktop item) is left where it is and the fence points to it. Desktop icons will be hidden so the \
+         fences take their place (you can turn that off from this menu).",
+        entries.len(),
+        app.files.root().display()
     ));
     let answer = unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Organize desktop"), MB_OKCANCEL | MB_ICONQUESTION) };
     if answer == IDOK {

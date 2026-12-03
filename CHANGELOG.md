@@ -2,6 +2,27 @@
 
 All notable changes to Corral. The version number lives in `Cargo.toml`.
 
+## 2.1.0
+
+**Files dragged in from the desktop are moved into Corral, and can be moved back out.**
+
+- **Move in.** Dragging something off the desktop (your own or the shared desktop) into a fence now *moves* it
+  into Corral's own folder, `%LOCALAPPDATA%\Corral\Files`, so the desktop ends up clean. On the same drive this
+  is an instant rename; across drives Corral copies and sends the original to the Recycle Bin. Hold Ctrl to copy
+  instead and leave the original where it is. Files and folders work, not only shortcuts. If a move is not
+  possible (file in use, shared-desktop item without administrator rights) the old behavior applies and the
+  original stays put.
+- **Move out.** Files Corral holds can be dragged out onto the desktop, into an Explorer folder or onto the
+  Recycle Bin and are *moved* there; dragging to another fence just reassigns them. New item-menu command
+  **Move back to desktop**, and **Remove this fence** puts its files back on the desktop. A file that cannot be
+  put back stays safe in the folder and Corral says where it is.
+- **Organize desktop** now moves the desktop's contents into the store as well (the confirmation says so).
+- Things dragged in from anywhere *other* than the desktop behave as before: shortcuts are copied, other files
+  and folders are only pointed at and never moved.
+- New tray command **Open folder of moved files**; the folder can be changed with `FilesFolder` in `config.json`.
+- The uninstaller now tells you that moved files are kept.
+- Tests: 9 new unit tests (53 in all) and `tools\files-test.ps1`, a live test with real Explorer drags.
+
 ## 2.0.0
 
 **A complete rewrite in Rust.** Corral 2.0 does everything the .NET 1.x series did, with the same look, the same

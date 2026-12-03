@@ -9,9 +9,9 @@ reads the same settings and shortcut store, and answers to the same `Corral.exe 
 straight over a 1.x install. The difference you will notice: it is a single native executable of about half a
 megabyte that needs no runtime installed.
 
-It runs in the system tray, never moves, renames or deletes your files, and copies the shortcuts you put in a
-fence into its own folder so you can delete the originals from the desktop. Real files and folders stay where
-they are and the fence points to them.
+It runs in the system tray. Drag something off your desktop into a fence and Corral **moves** it into its own
+folder, so the desktop ends up clean; drag it back out onto the desktop, into Explorer or into another fence
+whenever you like. Things you drag in from anywhere else stay where they are and the fence points to them.
 
 ## Documentation
 
@@ -23,7 +23,7 @@ they are and the fence points to them.
 
 ## Quick start
 
-**Install it.** Run `installer\Output\Corral-Setup-2.0.0.exe` (build it first if it is missing, see below).
+**Install it.** Run `installer\Output\Corral-Setup-2.1.0.exe` (build it first if it is missing, see below).
 
 **Or run from source** (needs the Rust toolchain and the MSVC build tools / Windows SDK):
 
@@ -81,8 +81,10 @@ Corral-rs/
 
 ## Safety, in one paragraph
 
-A shortcut (`.lnk`, `.url`) put in a fence is **copied** into Corral's own folder, so deleting the original
-from the desktop does not affect the fence. Real files and folders are *not* copied: the fence points to them.
-Corral never moves, renames or deletes your files, and dragging an item out of a fence into Explorer can only
-copy or link, never move. Desktop icons that Corral hides are always shown again when it exits. If they are
+Items dragged from the **desktop** into a fence are **moved** into `%LOCALAPPDATA%\Corral\Files` (an instant
+rename on the same drive; hold Ctrl to copy instead), and moved back out when you drag them to the desktop,
+Explorer or another fence, or choose "Move back to desktop". Nothing is deleted: a cross-drive move recycles the
+original, and removing a fence puts its files back on the desktop. Shortcuts dragged in from anywhere else are
+copied into `%APPDATA%\Corral\Links`, and other files and folders from elsewhere are only pointed at and never
+moved. Desktop icons that Corral hides are always shown again when it exits. If they are
 ever stuck hidden, right-click the desktop and choose View -> Show desktop icons.

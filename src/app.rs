@@ -4,6 +4,7 @@
 use crate::config::{log, AppConfig, ConfigStore, DoubleClickMode, FenceData};
 use crate::desktop_model::DesktopModel;
 use crate::fence::Fence;
+use crate::file_store::FileStore;
 use crate::icons::IconService;
 use crate::layout::{self, DragMode};
 use crate::link_store::LinkStore;
@@ -12,6 +13,7 @@ use crate::shell;
 use crate::util::Rect;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -32,6 +34,17 @@ pub const COLOR_PRESETS: [(&str, &str); 10] = [
 
 pub const TIMER_SAVE: usize = 1;
 
+/// What to do with things that arrive in a fence from outside it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Intake {
+    /// They are already where they belong (moved between fences, restored from the saved file).
+    AsIs,
+    /// Desktop items are moved into Corral's folder.
+    Move,
+    /// Desktop items are copied into Corral's folder and the originals stay (Ctrl held).
+    Copy,
+}
+
 /// A drag that started inside one of our own fences.
 pub struct DragPayload {
     /// Window handle (as an integer) of the fence the items came from.
@@ -43,6 +56,7 @@ pub struct App {
     pub store: ConfigStore,
     pub config: RefCell<AppConfig>,
     pub links: LinkStore,
+    pub files: FileStore,
     pub gfx: Gfx,
     pub icons: IconService,
     pub fences: RefCell<Vec<Rc<Fence>>>,
@@ -78,6 +92,13 @@ impl App {
     pub fn new(store: ConfigStore, msg_hwnd: HWND) -> Option<Rc<App>> {
         let config = store.load();
         let links = LinkStore::new(store.directory().join("Links"));
+        let files_root = match config.files_folder.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+            Some(custom) => PathBuf::from(custom),
+            // With --config (tests, a second profile) keep the files beside that config so nothing is shared.
+            None if store.is_custom() => store.directory().join("Files"),
+            None => shell::local_app_data().join("Corral").join("Files"),
+        };
+        let files = FileStore::new(files_root, shell::desktop_folders());
         let gfx = match Gfx::new() {
             Ok(g) => g,
             Err(e) => {
@@ -89,6 +110,7 @@ impl App {
             store,
             config: RefCell::new(config),
             links,
+            files,
             gfx,
             icons: IconService::new(msg_hwnd),
             fences: RefCell::new(Vec::new()),
@@ -208,15 +230,21 @@ impl App {
         let held: Vec<String> = if fence.is_portal() { Vec::new() } else { fence.data.borrow().items.clone() };
         self.fences.borrow_mut().retain(|f| !Rc::ptr_eq(f, fence));
         fence.destroy();
+        let mut stuck: Vec<String> = Vec::new();
         for path in held {
-            self.discard_if_unused(&path);
+            if !self.release_if_unused(&path) {
+                stuck.push(path);
+            }
         }
         self.request_save();
+        if !stuck.is_empty() {
+            self.warn_stuck(&stuck);
+        }
     }
 
     /// Moves items between fences. The shortcut copies travel with them, so they are not discarded.
     pub fn transfer_items(&self, source: isize, target: &Rc<Fence>, paths: Vec<String>, index: usize) {
-        target.add_paths(&paths, Some(index));
+        target.add_paths(&paths, Some(index), Intake::AsIs);
         let src = self.fences.borrow().iter().find(|f| f.hwnd().0 as isize == source).cloned();
         if let Some(src) = src {
             if !src.is_portal() {
@@ -225,16 +253,77 @@ impl App {
         }
     }
 
-    /// Discards a stored shortcut copy once no fence refers to it any more (to the Recycle Bin).
-    pub fn discard_if_unused(&self, path: &str) {
+    /// True when some fence (other than a portal) holds this exact path.
+    pub fn is_held(&self, path: &str) -> bool {
         let lower = path.to_lowercase();
-        let in_use = self.fences.borrow().iter().any(|f| {
+        self.fences.borrow().iter().any(|f| {
             let d = f.data.borrow();
             d.portal_path.is_none() && d.items.iter().any(|p| p.to_lowercase() == lower)
-        });
-        if !in_use {
-            self.links.discard(path);
+        })
+    }
+
+    /// An item has left its fence for good, and no fence holds it any more. A file Corral moved in goes back to
+    /// the desktop; a private shortcut copy goes to the Recycle Bin; a plain reference is left alone.
+    /// Returns false only when a stored file could not be put back (it stays safe in Corral's folder).
+    pub fn release_if_unused(&self, path: &str) -> bool {
+        if self.is_held(path) {
+            return true;
         }
+        if self.files.is_stored(path) {
+            if !Path::new(path).exists() {
+                return true; // already gone (moved out by Explorer)
+            }
+            let Some(desktop) = self.files.home_desktop() else { return false };
+            return match self.files.give_back(path, desktop) {
+                Ok(_) => true,
+                Err(e) => {
+                    log(&format!("Could not move {path} back to the desktop: {e}"));
+                    false
+                }
+            };
+        }
+        self.links.discard(path);
+        true
+    }
+
+    /// Tells the user about stored files that could not be put back on the desktop.
+    pub fn warn_stuck(&self, paths: &[String]) {
+        let names: Vec<String> = paths.iter().take(8).map(|p| shell::display_name(p)).collect();
+        let more = if paths.len() > names.len() { format!("\n...and {} more", paths.len() - names.len()) } else { String::new() };
+        let text = crate::util::wide(&format!(
+            "These could not be moved back to the desktop:\n\n{}{}\n\nThey are safe in {}",
+            names.join("\n"),
+            more,
+            self.files.root().display()
+        ));
+        unsafe {
+            MessageBoxW(Some(self.msg_hwnd), windows::core::PCWSTR(text.as_ptr()), windows::core::w!("Corral"), MB_OK | MB_ICONWARNING);
+        }
+    }
+
+    /// True when dropping `path` into a fence would move it into Corral's folder.
+    pub fn will_move_in(&self, path: &str) -> bool {
+        self.files.is_desktop_item(path) && !self.is_held(path) && !self.files.is_stored(path)
+    }
+
+    /// The path a fence should keep for something that arrived from `source`.
+    ///
+    /// * Items already inside Corral's folders stay as they are.
+    /// * Things on the desktop (not already referenced by a fence) are moved into Corral's folder, or copied
+    ///   when `intake` is [`Intake::Copy`]. If that is not possible the fall-back is the older behaviour.
+    /// * Shortcuts from anywhere else are copied into the link store; other files and folders are referenced.
+    pub fn take(&self, source: &str, existing: &[String], intake: Intake) -> String {
+        if intake == Intake::AsIs || self.files.is_stored(source) || self.links.is_stored(source) {
+            return source.to_string();
+        }
+        // Moving a file another fence still points at would break that fence.
+        if self.will_move_in(source) && Path::new(source).exists() {
+            match self.files.take_in(source, intake == Intake::Copy) {
+                Ok(dest) => return dest.to_string_lossy().into_owned(),
+                Err(e) => log(&format!("Could not move {source} into Corral: {e}")),
+            }
+        }
+        self.links.adopt(source, existing)
     }
 
     /// One-time upgrade for fences saved before shortcuts were copied: any shortcut a fence still points at
@@ -419,8 +508,8 @@ impl App {
         shell::desktop_entries(&held)
     }
 
-    /// Creates category fences from the desktop contents. Shortcuts are copied into Corral's store; other files
-    /// and folders are referenced. Nothing on the desktop is moved or deleted. Returns how many items were placed.
+    /// Creates category fences from the desktop contents. Everything is moved off the desktop into Corral's
+    /// folder (what could not be moved is referenced, shortcuts copied). Returns how many items were placed.
     pub fn organize_desktop(&self, entries: Vec<(String, bool)>) -> usize {
         let total = entries.len();
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
@@ -433,7 +522,7 @@ impl App {
             originals.sort_by_key(|p| shell::display_name(p).to_lowercase());
             let mut kept: Vec<String> = Vec::new();
             for src in originals {
-                let adopted = self.links.adopt(&src, &kept);
+                let adopted = self.take(&src, &kept, Intake::Move);
                 if !kept.iter().any(|k| k.eq_ignore_ascii_case(&adopted)) {
                     kept.push(adopted);
                 }
