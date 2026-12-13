@@ -141,11 +141,11 @@ pub fn input_dialog(owner: Option<HWND>, title: &str, prompt: &str, initial: &st
         if let Some(o) = owner {
             let _ = EnableWindow(o, true);
         }
+        let _ = DestroyWindow(hwnd);
         let state = STATE.with(|s| s.borrow_mut().take());
         if let Some(st) = &state {
             let _ = DeleteObject(st.font.into());
         }
-        let _ = DestroyWindow(hwnd);
         state.and_then(|s| s.result)
     }
 }

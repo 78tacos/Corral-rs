@@ -282,6 +282,9 @@ impl Surface {
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
+            if dc.is_invalid() {
+                return None;
+            }
             let bi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -295,7 +298,13 @@ impl Surface {
                 ..Default::default()
             };
             let mut bits: *mut c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let bmp = match CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = DeleteDC(dc);
+                    return None;
+                }
+            };
             let old = SelectObject(dc, bmp.into());
             Some(Surface { dc, bmp, old, w, h })
         }

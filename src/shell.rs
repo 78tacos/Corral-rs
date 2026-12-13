@@ -86,13 +86,18 @@ pub fn show_properties(path: &str, owner: HWND) {
 
 /// Opens Explorer with `path` highlighted.
 pub fn reveal_in_explorer(path: &str) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn();
+    let w = wide(path);
+    unsafe {
+        let mut pidl = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).is_ok() && !pidl.is_null() {
+            let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+            CoTaskMemFree(Some(pidl as *const c_void));
+        }
+    }
 }
 
 pub fn open_folder(path: &Path) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{}\"", path.display())).spawn();
+    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
 
 // ---- pickers -------------------------------------------------------------------------------------------------

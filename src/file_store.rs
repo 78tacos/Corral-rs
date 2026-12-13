@@ -108,7 +108,7 @@ impl FileStore {
 }
 
 fn normal(p: &Path) -> String {
-    p.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
 fn is_inside(root: &Path, path: &Path) -> bool {
@@ -116,6 +116,43 @@ fn is_inside(root: &Path, path: &Path) -> bool {
     let mut root = normal(&root);
     root.push('\\');
     normal(&full).starts_with(&root)
+}
+
+fn same_or_inside(root: &Path, path: &Path) -> bool {
+    let (Ok(full), Ok(root)) = (std::path::absolute(path), std::path::absolute(root)) else { return false };
+    let full = normal(&full);
+    let root = normal(&root);
+    full == root || full.starts_with(&format!("{root}\\"))
+}
+
+/// True when `path` is a symlink or an NTFS directory junction/mount point (without falsely flagging
+/// OneDrive cloud placeholders, which also carry `FILE_ATTRIBUTE_REPARSE_POINT`).
+fn is_link_or_junction(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return false;
+    }
+    let trimmed = path.to_string_lossy();
+    let trimmed = trimmed.trim_end_matches(['\\', '/']);
+    let w = crate::util::wide(trimmed);
+    let mut data = WIN32_FIND_DATAW::default();
+    unsafe {
+        let Ok(handle) = FindFirstFileW(PCWSTR(w.as_ptr()), &mut data) else {
+            return true; // fail closed if we cannot inspect the reparse tag
+        };
+        let _ = FindClose(handle);
+    }
+    matches!(data.dwReserved0, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
 }
 
 /// `name` in `dir`, or `name (2)`, `name (3)`... when that is taken.
@@ -134,21 +171,26 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
 
 /// Copies a file or a whole folder. Links and junctions inside a folder are skipped rather than followed.
 pub fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
+    if same_or_inside(from, to) {
+        return Err(io::Error::other("destination is inside source"));
+    }
     let meta = fs::symlink_metadata(from)?;
+    if is_link_or_junction(from, &meta) {
+        return Err(io::Error::other("refusing to copy a link"));
+    }
     if meta.is_dir() {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
-            let ft = entry.file_type()?;
-            if ft.is_symlink() {
-                log(&format!("Skipped link while copying: {}", entry.path().display()));
+            let child_path = entry.path();
+            let child_meta = fs::symlink_metadata(&child_path)?;
+            if is_link_or_junction(&child_path, &child_meta) {
+                log(&format!("Skipped link while copying: {}", child_path.display()));
                 continue;
             }
-            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
+            copy_recursive(&child_path, &to.join(entry.file_name()))?;
         }
         Ok(())
-    } else if meta.file_type().is_symlink() {
-        Err(io::Error::other("refusing to copy a link"))
     } else {
         fs::copy(from, to)?;
         // A read-only original must not make the copy undeletable.
@@ -163,12 +205,21 @@ pub fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn remove_any(p: &Path) -> io::Result<()> {
-    if p.is_dir() {
+    let meta = match fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if is_link_or_junction(p, &meta) {
+        if meta.is_dir() {
+            fs::remove_dir(p)
+        } else {
+            fs::remove_file(p)
+        }
+    } else if meta.is_dir() {
         fs::remove_dir_all(p)
-    } else if p.exists() {
-        fs::remove_file(p)
     } else {
-        Ok(())
+        fs::remove_file(p)
     }
 }
 
@@ -321,5 +372,14 @@ mod tests {
         assert!(!to.exists());
         assert!(f.recycled.borrow().is_empty());
         assert!(f.store.take_in(missing.to_str().unwrap(), false).is_err());
+    }
+
+    #[test]
+    fn copy_recursive_refuses_destination_inside_source() {
+        let f = fixture("selfnest");
+        let dir = f.desktop.join("Folder");
+        write(&dir.join("a.txt"), "A");
+        assert!(copy_recursive(&dir, &dir.join("nested")).is_err());
+        assert!(copy_recursive(&dir, &dir).is_err());
     }
 }

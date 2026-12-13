@@ -134,6 +134,10 @@ impl AppConfig {
         }
         self.double_click_desktop = None;
         self.double_click_hides_icons = None;
+        self.opacity = self.opacity.clamp(0, 100);
+        for fence in &mut self.fences {
+            fence.icon_size = fence.icon_size.clamp(16, 128);
+        }
     }
 
     pub fn double_click_mode(&self) -> DoubleClickMode {

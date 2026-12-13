@@ -47,9 +47,9 @@ impl ListLayout {
             win_w - px(BORDER + LIST_PAD, scale),
             win_h - px(BORDER + LIST_PAD, scale),
         );
-        let cell_w = px(cell_w_dip(icon_size), scale);
-        let cell_h = px(cell_h_dip(icon_size), scale);
-        let cols = (area.width() / cell_w.max(1)).max(1);
+        let cell_w = px(cell_w_dip(icon_size), scale).max(1);
+        let cell_h = px(cell_h_dip(icon_size), scale).max(1);
+        let cols = (area.width() / cell_w).max(1);
         ListLayout { area, cell_w, cell_h, cols, count, scroll }
     }
 
@@ -564,5 +564,12 @@ mod tests {
         if let Some(p) = second_row {
             assert!(p.y >= plan[0].y + plan[0].h);
         }
+    }
+
+    #[test]
+    fn degenerate_icon_size_never_divides_by_zero() {
+        let l = ListLayout::new(300, 200, 1.0, -40, 3, 0);
+        assert!(l.cell_w >= 1 && l.cell_h >= 1);
+        let _ = l.hit_item(20, 50);
     }
 }

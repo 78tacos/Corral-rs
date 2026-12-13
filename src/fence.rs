@@ -136,10 +136,10 @@ impl Fence {
             }),
         });
 
-        let raw = Rc::into_raw(fence.clone());
+        let hinst: HINSTANCE = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?.into() };
+        let raw = Rc::as_ptr(&fence);
         let title = crate::util::wide(&data.title);
         let created = unsafe {
-            let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?.into();
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 CLASS,
@@ -159,7 +159,6 @@ impl Fence {
             Ok(h) => h,
             Err(e) => {
                 log(&format!("could not create fence window: {e}"));
-                unsafe { Rc::decrement_strong_count(raw) };
                 return None;
             }
         };
@@ -598,7 +597,7 @@ impl Fence {
 
     fn restart_watcher(&self) {
         let folder = self.data.borrow().portal_path.clone();
-        let watcher = folder.filter(|f| std::path::Path::new(f).is_dir()).map(|f| PortalWatcher::start(self.hwnd.get(), &f));
+        let watcher = folder.filter(|f| std::path::Path::new(f).is_dir()).and_then(|f| PortalWatcher::start(self.hwnd.get(), &f));
         self.ui.borrow_mut().watcher = watcher;
     }
 
@@ -1159,8 +1158,10 @@ pub fn launch(path: &str, verb: Option<&str>) {
 unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lp.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        if let Some(f) = (cs.lpCreateParams as *const Fence).as_ref() {
+        let ptr = cs.lpCreateParams as *const Fence;
+        if let Some(f) = ptr.as_ref() {
+            Rc::increment_strong_count(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             f.hwnd.set(hwnd);
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1169,14 +1170,14 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    // borrow the Rc that was leaked into the window at creation without taking ownership of it
+    // borrow the Rc owned by the window without taking ownership of it
     Rc::increment_strong_count(ptr);
     let fence = Rc::from_raw(ptr);
     let result = fence.handle(hwnd, msg, wp, lp);
     drop(fence);
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        Rc::decrement_strong_count(ptr); // the reference leaked in Fence::create
+        Rc::decrement_strong_count(ptr); // the reference acquired in WM_NCCREATE
     }
     match result {
         Some(r) => r,
@@ -1193,10 +1194,10 @@ struct PortalWatcher {
 }
 
 impl PortalWatcher {
-    fn start(hwnd: HWND, folder: &str) -> PortalWatcher {
+    fn start(hwnd: HWND, folder: &str) -> Option<PortalWatcher> {
         use windows::Win32::Storage::FileSystem::*;
         use windows::Win32::System::Threading::*;
-        let stop = unsafe { CreateEventW(None, true, false, None) }.unwrap_or_default();
+        let stop = unsafe { CreateEventW(None, true, false, None) }.ok()?;
         let stop_raw = stop.0 as isize;
         let hwnd_raw = hwnd.0 as isize;
         let folder = crate::util::wide(folder);
@@ -1222,21 +1223,25 @@ impl PortalWatcher {
             }
             let _ = FindCloseChangeNotification(change);
         });
-        PortalWatcher { stop, thread: Some(thread) }
+        Some(PortalWatcher { stop, thread: Some(thread) })
     }
 }
 
 impl Drop for PortalWatcher {
     fn drop(&mut self) {
         use windows::Win32::System::Threading::SetEvent;
-        unsafe {
-            let _ = SetEvent(self.stop);
+        if !self.stop.is_invalid() {
+            unsafe {
+                let _ = SetEvent(self.stop);
+            }
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        unsafe {
-            let _ = CloseHandle(self.stop);
+        if !self.stop.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.stop);
+            }
         }
     }
 }
