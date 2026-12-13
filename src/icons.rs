@@ -174,7 +174,8 @@ unsafe fn read_pixels(hbm: HBITMAP) -> Option<(i32, i32, Vec<u8>)> {
         },
         ..Default::default()
     };
-    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut pixels = vec![0u8; len];
     let dc = GetDC(None);
     let lines = GetDIBits(dc, hbm, 0, h as u32, Some(pixels.as_mut_ptr() as *mut c_void), &mut bmi, DIB_RGB_COLORS);
     ReleaseDC(None, dc);

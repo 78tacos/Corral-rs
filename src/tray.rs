@@ -88,7 +88,7 @@ fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
             IMAGE_ICON,
             size,
             size,
-            LR_DEFAULTCOLOR,
+            LR_DEFAULTCOLOR | LR_SHARED,
         ) {
             nid.hIcon = HICON(h.0);
         }
@@ -104,7 +104,12 @@ pub fn add_tray_icon(hwnd: HWND) {
 }
 
 pub fn remove_tray_icon(hwnd: HWND) {
-    let nid = tray_data(hwnd);
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        ..Default::default()
+    };
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
