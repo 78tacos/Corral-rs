@@ -13,7 +13,7 @@ use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -225,6 +225,113 @@ pub fn desktop_entries(skip: &HashSet<String>) -> Vec<(String, bool)> {
 
 // ---- monitors and DPI ----------------------------------------------------------------------------------------
 
+/// Metadata for a connected physical display, used to remember and restore fence positions per monitor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorInfo {
+    /// Stable hardware monitor identifier (device interface path from `EnumDisplayDevicesW`),
+    /// falling back to `device_name` when unavailable.
+    pub id: String,
+    /// GDI display name, e.g. `\\.\DISPLAY1`.
+    pub device_name: String,
+    /// Full monitor rectangle in virtual-desktop physical pixels.
+    pub bounds: Rect,
+    /// Work area (excluding taskbar) in virtual-desktop physical pixels.
+    pub work: Rect,
+    /// DPI scale factor (1.0 = 96 dpi).
+    pub scale: f32,
+    pub is_primary: bool,
+}
+
+fn monitor_hardware_id(device_name: &[u16]) -> Option<String> {
+    unsafe {
+        let mut dd = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        // EDD_GET_DEVICE_INTERFACE_NAME = 1 returns the stable PnP/EDID device path for the physical monitor.
+        if EnumDisplayDevicesW(PCWSTR(device_name.as_ptr()), 0, &mut dd, 1).as_bool() {
+            let id = from_wide(&dd.DeviceID);
+            if !id.trim().is_empty() {
+                return Some(id);
+            }
+        }
+        // Fallback without EDD_GET_DEVICE_INTERFACE_NAME
+        let mut dd2 = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        if EnumDisplayDevicesW(PCWSTR(device_name.as_ptr()), 0, &mut dd2, 0).as_bool() {
+            let id = from_wide(&dd2.DeviceID);
+            if !id.trim().is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn monitor_info_from_handle(mon: HMONITOR) -> Option<MonitorInfo> {
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(mon, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let device_name = from_wide(&info.szDevice);
+        let id = monitor_hardware_id(&info.szDevice).unwrap_or_else(|| device_name.clone());
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let scale = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x > 0 {
+            dpi_x as f32 / 96.0
+        } else {
+            system_scale()
+        };
+        Some(MonitorInfo {
+            id,
+            device_name,
+            bounds: info.monitorInfo.rcMonitor.into(),
+            work: info.monitorInfo.rcWork.into(),
+            scale,
+            is_primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+        })
+    }
+}
+
+pub fn all_monitors() -> Vec<MonitorInfo> {
+    unsafe extern "system" fn collect(mon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let list = &mut *(data.0 as *mut Vec<MonitorInfo>);
+        if let Some(info) = monitor_info_from_handle(mon) {
+            list.push(info);
+        }
+        TRUE
+    }
+    let mut list: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut list as *mut _ as isize));
+    }
+    list
+}
+
+/// Monitor nearest `rect` (or containing the largest portion of it).
+pub fn monitor_for_rect(rect: Rect) -> Option<MonitorInfo> {
+    unsafe {
+        let r: RECT = rect.into();
+        let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        monitor_info_from_handle(mon)
+    }
+}
+
+/// Monitor containing or nearest screen point `(x, y)`.
+pub fn monitor_for_point(x: i32, y: i32) -> Option<MonitorInfo> {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        monitor_info_from_handle(mon)
+    }
+}
+
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
 pub fn primary_work_area() -> Rect {
     let mut r = RECT::default();
     unsafe {
@@ -239,32 +346,11 @@ pub fn primary_work_area() -> Rect {
 
 /// Work area (screen minus taskbar) of the monitor nearest `rect`.
 pub fn work_area_for(rect: Rect) -> Rect {
-    unsafe {
-        let r: RECT = rect.into();
-        let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(mon, &mut info).as_bool() {
-            info.rcWork.into()
-        } else {
-            primary_work_area()
-        }
-    }
+    monitor_for_rect(rect).map(|m| m.work).unwrap_or_else(primary_work_area)
 }
 
 pub fn all_work_areas() -> Vec<Rect> {
-    unsafe extern "system" fn collect(mon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
-        let list = &mut *(data.0 as *mut Vec<Rect>);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(mon, &mut info).as_bool() {
-            list.push(info.rcWork.into());
-        }
-        TRUE
-    }
-    let mut list: Vec<Rect> = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut list as *mut _ as isize));
-    }
-    list
+    all_monitors().into_iter().map(|m| m.work).collect()
 }
 
 /// Scale factor (1.0 = 96 dpi) for a window.

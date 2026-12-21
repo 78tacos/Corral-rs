@@ -23,7 +23,7 @@ whenever you like. Things you drag in from anywhere else stay where they are and
 
 ## Quick start
 
-**Install it.** Run `installer\Output\Corral-Setup-2.1.0.exe` (build it first if it is missing, see below).
+**Install it.** Run `installer\Output\Corral-Setup-2.2.0.exe` (build it first if it is missing, see below). The installer includes both `Corral.exe` and `corral-cli.exe` (a JSON-capable CLI for scripts and AI agents to inspect, organize, and auto-sort fences live).
 
 **Or run from source** (needs the Rust toolchain and the MSVC build tools / Windows SDK):
 

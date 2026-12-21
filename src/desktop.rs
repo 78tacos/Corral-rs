@@ -68,11 +68,13 @@ pub fn is_desktop_surface(pt: POINT) -> bool {
     if h.is_invalid() {
         return false;
     }
-    match class_of(h).as_str() {
-        "SysListView32" => unsafe { GetParent(h) }.map_or(false, |p| class_of(p) == "SHELLDLL_DefView"),
-        "SHELLDLL_DefView" | "Progman" | "WorkerW" => true,
-        _ => false,
+    let lv = find_listview();
+    if lv.is_invalid() {
+        return class_of(h) == "Progman";
     }
+    let defview = unsafe { GetParent(lv) }.unwrap_or_default();
+    let host = if defview.is_invalid() { HWND::default() } else { unsafe { GetParent(defview) }.unwrap_or_default() };
+    h == lv || h == defview || (!host.is_invalid() && h == host) || class_of(h) == "Progman"
 }
 
 /// Asks UI Automation what is under the cursor. Any failure counts as "an icon", so the feature fails safe.

@@ -2,6 +2,38 @@
 
 All notable changes to Corral. The version number lives in `Cargo.toml`.
 
+## 2.2.0
+
+**Monitor memory, per-fence styling, marquee box selection, `corral-cli` for agent auto-sorting, and reliability fixes.**
+
+- **Monitor-aware fence positioning.** Fences now remember their physical monitor (hardware PnP device ID) and
+  work-area-relative position (`MonitorId`, `MonitorName`, `MonitorX`, `MonitorY`). When a display sleeps or
+  disconnects, its fences park temporarily on the primary monitor without overwriting their saved home position
+  and automatically move back when the display reconnects—even if its virtual origin changed or went negative.
+  New fences spawn on the monitor under the cursor.
+- **Per-fence background & color menus.** Each fence's right-click menu now has its own **Background** (Blur
+  mode + Opacity), **Color**, and **Title bar color** submenus with Default fallbacks to the app-wide settings.
+- **Mouse marquee / box selection.** Click and drag on empty space inside a fence body to draw a translucent
+  selection box and select groups of items (supports Shift-add, Ctrl-toggle, reverse dragging, and auto-scroll).
+- **`corral-cli` + live GUI reload.** New standalone `corral-cli.exe` bundled alongside `Corral.exe` with
+  `--json` output on every command (`status`, `monitors`, `desktop`, `list`, `show`, `create`, `update`, `delete`,
+  `add`, `remove`, `move-item`, `sort`, `auto-sort`, `apply-plan`, `arrange`, `reload`, `quit`). Changes trigger a
+  live reload in the running Corral GUI via the `Corral.Reload` event—no restart needed.
+- **Rolled-up fence interaction fixes.** Fixed rolled-up fences getting stuck peeking open or becoming hard to
+  interact with: suppresses immediate re-peek until the cursor leaves, checks `WindowFromPoint` with a
+  self-rearming unpeek watchdog, disables resize grips while rolled up, raises active/peeking fences above
+  overlapping sibling fences (still below normal windows), peeks open during OLE drag-over, handles
+  `WM_CANCELMODE`, never disables a fence window during rename, and retries `UpdateLayeredWindow` on error.
+- **Drag-and-drop safety fixes.** Prevents dropped shortcuts from being lost or orphaned: never reports
+  `DROPEFFECT_MOVE` back to external drag sources, saves `config.json` immediately after intake/removal/transfer,
+  skips re-adopting `Files/` items into `Links/`, and selects and scrolls newly dropped items into view.
+- **Shortcut icon fixes.** Resolves UWP / Microsoft Store `.lnk` icons via `shell:AppsFolder\<AUMID>`, falls back
+  to the target when a `.lnk` has a broken `IconLocation`, reads `.url` `IconFile`/`IconIndex` directly when
+  present, adds multi-stage shell icon fallbacks and premultiplied-alpha normalization, stops permanently caching
+  icon failures, refreshes icons on `WM_DEVICECHANGE`, and adds **Refresh icons** to fence and tray menus.
+- **Tests:** 69 unit & integration tests (covering monitor unplug/reconnect, marquee geometry, per-fence
+  appearance, shortcut icons, and full `corral-cli` workflows).
+
 ## 2.1.0
 
 **Files dragged in from the desktop are moved into Corral, and can be moved back out.**

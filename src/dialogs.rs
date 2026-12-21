@@ -2,14 +2,14 @@
 
 use crate::shell;
 use crate::util::{from_wide, wide};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETSEL};
 use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const ID_OK: i32 = 1;
@@ -25,10 +25,16 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static IN_DIALOG: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Asks for one line of text. None if cancelled.
 pub fn input_dialog(owner: Option<HWND>, title: &str, prompt: &str, initial: &str) -> Option<String> {
+    if IN_DIALOG.with(|d| d.get()) {
+        return None;
+    }
+    IN_DIALOG.with(|d| d.set(true));
+    let _reset = scopeguard_reset();
     unsafe {
         let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?.into();
         let class = w!("CorralInputDialog");
@@ -46,7 +52,10 @@ pub fn input_dialog(owner: Option<HWND>, title: &str, prompt: &str, initial: &st
         let scale = shell::system_scale();
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let (cw, ch) = (px(380), px(150));
-        let work = shell::primary_work_area();
+        let work = shell::cursor_pos()
+            .and_then(|(cx, cy)| shell::monitor_for_point(cx, cy))
+            .map(|m| m.work)
+            .unwrap_or_else(shell::primary_work_area);
         let t = wide(title);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
@@ -114,9 +123,6 @@ pub fn input_dialog(owner: Option<HWND>, title: &str, prompt: &str, initial: &st
 
         STATE.with(|s| *s.borrow_mut() = Some(State { edit, font, done: false, result: None }));
 
-        if let Some(o) = owner {
-            let _ = EnableWindow(o, false);
-        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(edit));
@@ -138,9 +144,6 @@ pub fn input_dialog(owner: Option<HWND>, title: &str, prompt: &str, initial: &st
             }
         }
 
-        if let Some(o) = owner {
-            let _ = EnableWindow(o, true);
-        }
         let _ = DestroyWindow(hwnd);
         let state = STATE.with(|s| s.borrow_mut().take());
         if let Some(st) = &state {
@@ -148,6 +151,16 @@ pub fn input_dialog(owner: Option<HWND>, title: &str, prompt: &str, initial: &st
         }
         state.and_then(|s| s.result)
     }
+}
+
+struct DialogGuard;
+impl Drop for DialogGuard {
+    fn drop(&mut self) {
+        IN_DIALOG.with(|d| d.set(false));
+    }
+}
+fn scopeguard_reset() -> DialogGuard {
+    DialogGuard
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

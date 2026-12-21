@@ -8,7 +8,7 @@
 
 #define AppExe "Corral.exe"
 #ifndef AppVersion
-  #define AppVersion "2.1.0"
+  #define AppVersion "2.2.0"
 #endif
 
 #ifdef TestBuild
@@ -58,6 +58,7 @@ Name: "startup"; Description: "Start {#AppName} when I sign in to Windows"; Grou
 
 [Files]
 Source: "..\target\release\corral.exe"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
+Source: "..\target\release\corral-cli.exe"; DestDir: "{app}"; DestName: "corral-cli.exe"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

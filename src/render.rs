@@ -125,14 +125,20 @@ impl Gfx {
             rt.BindDC(hdc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
             rt.BeginDraw();
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            // Alpha 1 (not 0): fully transparent pixels are click-through on a layered window.
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 / 255.0 }));
-            let brush = rt.CreateSolidColorBrush(&Color::white(1.0).d2d(), None)?;
-            Ok(Painter { gfx: self, rt, brush })
+            // Alpha 2 (not 0): fully transparent pixels are click-through on a layered window; 2/255 avoids
+            // any float->u8 truncation to 0 while remaining visually imperceptible.
+            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 2.0 / 255.0 }));
+            match rt.CreateSolidColorBrush(&Color::white(1.0).d2d(), None) {
+                Ok(brush) => Ok(Painter { gfx: self, rt, brush }),
+                Err(e) => {
+                    let _ = rt.EndDraw(None, None);
+                    Err(e)
+                }
+            }
         }
     }
 
-    fn recreate(&self) {
+    pub(crate) fn recreate(&self) {
         if let Ok(rt) = make_render_target(&self.d2d) {
             *self.rt.borrow_mut() = rt;
             self.generation.set(self.generation.get() + 1);
@@ -150,6 +156,14 @@ impl Painter<'_> {
     fn color(&self, c: Color) -> &ID2D1SolidColorBrush {
         unsafe { self.brush.SetColor(&c.d2d()) };
         &self.brush
+    }
+
+    pub fn fill_rect(&self, r: D2D_RECT_F, c: Color) {
+        unsafe { self.rt.FillRectangle(&r, self.color(c)) };
+    }
+
+    pub fn stroke_rect(&self, r: D2D_RECT_F, width: f32, c: Color) {
+        unsafe { self.rt.DrawRectangle(&r, self.color(c), width, None) };
     }
 
     pub fn fill_round(&self, r: D2D_RECT_F, radius: f32, c: Color) {
@@ -298,12 +312,9 @@ impl Surface {
                 ..Default::default()
             };
             let mut bits: *mut c_void = std::ptr::null_mut();
-            let bmp = match CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(b) => b,
-                Err(_) => {
-                    let _ = DeleteDC(dc);
-                    return None;
-                }
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
             };
             let old = SelectObject(dc, bmp.into());
             Some(Surface { dc, bmp, old, w, h })
@@ -322,14 +333,21 @@ impl Drop for Surface {
 }
 
 /// Shows the surface as the window's contents at (x, y). The window takes the surface's size.
-pub fn present(hwnd: HWND, surface: &Surface, x: i32, y: i32) {
+/// Returns true if `UpdateLayeredWindow` succeeded.
+pub fn present(hwnd: HWND, surface: &Surface, x: i32, y: i32) -> bool {
     unsafe {
         let screen = GetDC(None);
         let pos = POINT { x, y };
         let size = SIZE { cx: surface.w, cy: surface.h };
         let src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&size), Some(surface.dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+        let res = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&size), Some(surface.dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
         ReleaseDC(None, screen);
+        if let Err(e) = res {
+            crate::config::log(&format!("UpdateLayeredWindow failed ({}x{} at {},{}): {e}", surface.w, surface.h, x, y));
+            false
+        } else {
+            true
+        }
     }
 }

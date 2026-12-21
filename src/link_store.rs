@@ -135,7 +135,12 @@ fn same_content(a: &Path, b: &Path) -> bool {
 
 /// Sends a file to the Recycle Bin (restorable) without showing any UI.
 pub fn recycle_to_bin(path: &Path) -> bool {
-    let mut from = wide_path(path);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut from = wide_path(&abs);
     from.push(0); // SHFileOperation wants a double-NUL-terminated list
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
@@ -144,7 +149,7 @@ pub fn recycle_to_bin(path: &Path) -> bool {
         ..Default::default()
     };
     let result = unsafe { SHFileOperationW(&mut op) };
-    result == 0 && !op.fAnyOperationsAborted.as_bool() && !path.exists()
+    result == 0 && !op.fAnyOperationsAborted.as_bool() && !abs.exists()
 }
 
 /// Where a `.lnk` points, or None. Used so "Open file location" shows the target's folder, as Explorer does.

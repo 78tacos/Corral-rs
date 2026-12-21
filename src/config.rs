@@ -2,7 +2,9 @@
 //! enum, same defaults) so the two builds can share `%APPDATA%\Corral\config.json`.
 
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -31,6 +33,16 @@ pub enum BlurMode {
     Frosted,
 }
 
+impl BlurMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            BlurMode::Off => "None",
+            BlurMode::Soft => "Soft blur",
+            BlurMode::Frosted => "Frosted",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct FenceData {
@@ -46,6 +58,27 @@ pub struct FenceData {
     pub icon_size: i32,
     /// Per-fence `#RRGGBB`; `None` uses the app default.
     pub tint: Option<String>,
+    /// Per-fence tint opacity 0-100; `None` uses the app default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<i32>,
+    /// Per-fence blur mode; `None` uses the app default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur: Option<BlurMode>,
+    /// Per-fence title bar `#RRGGBB`; `None` uses the default dark translucent strip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_tint: Option<String>,
+    /// Stable hardware monitor identifier (PnP device interface path) for restoring onto the right display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_id: Option<String>,
+    /// Monitor display device name (e.g. `\\.\DISPLAY1`), used as fallback when `monitor_id` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_name: Option<String>,
+    /// Offset from the home monitor's work-area left edge (physical pixels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_x: Option<i32>,
+    /// Offset from the home monitor's work-area top edge (physical pixels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_y: Option<i32>,
     /// When set the fence mirrors this folder and `items` is ignored.
     pub portal_path: Option<String>,
     pub items: Vec<String>,
@@ -63,13 +96,37 @@ impl Default for FenceData {
             rolled_up: false,
             icon_size: 48,
             tint: None,
+            opacity: None,
+            blur: None,
+            title_tint: None,
+            monitor_id: None,
+            monitor_name: None,
+            monitor_x: None,
+            monitor_y: None,
             portal_path: None,
             items: Vec::new(),
         }
     }
 }
 
-fn new_id() -> String {
+impl FenceData {
+    /// Effective tint hex for this fence, falling back to the app default.
+    pub fn effective_tint<'a>(&'a self, cfg: &'a AppConfig) -> &'a str {
+        self.tint.as_deref().unwrap_or(&cfg.tint)
+    }
+
+    /// Effective opacity (0-100) for this fence, falling back to the app default.
+    pub fn effective_opacity(&self, cfg: &AppConfig) -> i32 {
+        self.opacity.unwrap_or(cfg.opacity).clamp(0, 100)
+    }
+
+    /// Effective blur mode for this fence, falling back to the app default.
+    pub fn effective_blur(&self, cfg: &AppConfig) -> BlurMode {
+        self.blur.unwrap_or(cfg.blur)
+    }
+}
+
+pub fn new_id() -> String {
     match windows::core::GUID::new() {
         Ok(g) => format!("{:032x}", g.to_u128()),
         Err(_) => "0".repeat(32),
@@ -135,8 +192,16 @@ impl AppConfig {
         self.double_click_desktop = None;
         self.double_click_hides_icons = None;
         self.opacity = self.opacity.clamp(0, 100);
-        for fence in &mut self.fences {
-            fence.icon_size = fence.icon_size.clamp(16, 128);
+        for f in &mut self.fences {
+            if f.id.trim().is_empty() {
+                f.id = new_id();
+            }
+            f.icon_size = f.icon_size.clamp(16, 128);
+            f.width = f.width.max(crate::layout::MIN_W);
+            f.height = f.height.max(crate::layout::MIN_EXPANDED_H);
+            if let Some(op) = f.opacity {
+                f.opacity = Some(op.clamp(0, 100));
+            }
         }
     }
 
@@ -148,16 +213,21 @@ impl AppConfig {
 pub struct ConfigStore {
     path: PathBuf,
     custom: bool,
+    read_only: Cell<bool>,
 }
 
 impl ConfigStore {
     pub fn new(path: Option<PathBuf>) -> Self {
         let custom = path.is_some();
-        let path = path.unwrap_or_else(|| {
-            let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-            base.join("Corral").join("config.json")
-        });
-        ConfigStore { path, custom }
+        let path = match path {
+            Some(p) if p.is_absolute() => p,
+            Some(p) => std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p),
+            None => {
+                let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+                base.join("Corral").join("config.json")
+            }
+        };
+        ConfigStore { path, custom, read_only: Cell::new(false) }
     }
 
     /// True when a settings file was named on the command line instead of the normal `%APPDATA%` one.
@@ -165,27 +235,69 @@ impl ConfigStore {
         self.custom
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn directory(&self) -> PathBuf {
-        self.path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     pub fn load(&self) -> AppConfig {
-        let mut cfg = match fs::read_to_string(&self.path) {
-            Ok(text) => {
-                // A UTF-8 BOM (Windows PowerShell's Set-Content -Encoding utf8) is harmless to accept.
-                let text = text.trim_start_matches('\u{feff}');
-                match serde_json::from_str::<AppConfig>(text) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        log(&format!("Could not read config, starting fresh: {e}"));
-                        let mut bad = self.path.clone().into_os_string();
-                        bad.push(".bad");
-                        let _ = fs::copy(&self.path, PathBuf::from(bad));
-                        AppConfig::default()
-                    }
+        let mut last_err = None;
+        let mut text_opt = None;
+        for attempt in 0..3 {
+            match fs::read_to_string(&self.path) {
+                Ok(text) => {
+                    text_opt = Some(text);
+                    last_err = None;
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) if attempt < 2 && e.kind() != ErrorKind::InvalidData => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
                 }
             }
-            Err(_) => AppConfig::default(), // no file yet
+        }
+
+        let mut cfg = if let Some(text) = text_opt {
+            // A UTF-8 BOM (Windows PowerShell's Set-Content -Encoding utf8) is harmless to accept.
+            let text = text.trim_start_matches('\u{feff}');
+            match serde_json::from_str::<AppConfig>(text) {
+                Ok(c) => c,
+                Err(e) => {
+                    log(&format!("Could not read config, starting fresh: {e}"));
+                    let mut bad = self.path.clone().into_os_string();
+                    bad.push(".bad");
+                    let _ = fs::copy(&self.path, PathBuf::from(bad));
+                    AppConfig::default()
+                }
+            }
+        } else if let Some(e) = last_err {
+            log(&format!("Could not open config ({e}); keeping existing file untouched"));
+            if e.kind() == ErrorKind::InvalidData {
+                let mut bad = self.path.clone().into_os_string();
+                bad.push(".bad");
+                let _ = fs::copy(&self.path, PathBuf::from(bad));
+                AppConfig::default()
+            } else {
+                self.read_only.set(true);
+                AppConfig::default()
+            }
+        } else {
+            AppConfig::default()
         };
         cfg.normalize();
         cfg
@@ -193,6 +305,9 @@ impl ConfigStore {
 
     /// Writes to a temporary file and renames it over the real one, so a crash cannot leave half a file.
     pub fn save(&self, cfg: &AppConfig) {
+        if self.read_only.get() {
+            return;
+        }
         let result = (|| -> std::io::Result<()> {
             fs::create_dir_all(self.directory())?;
             let mut tmp = self.path.clone().into_os_string();
@@ -358,5 +473,64 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn non_utf8_config_is_backed_up_and_bare_config_is_absolutized() {
+        let dir = temp_dir("nonutf8");
+        let file = dir.join("config.json");
+        fs::write(&file, [0xffu8, 0xfe, 0x7b, 0x00]).unwrap();
+        let store = ConfigStore::new(Some(file.clone()));
+        let cfg = store.load();
+        assert_eq!(cfg.double_click_action, Some(DoubleClickMode::Fences));
+        let mut bad = file.into_os_string();
+        bad.push(".bad");
+        assert!(PathBuf::from(bad).exists());
+
+        let bare = ConfigStore::new(Some(PathBuf::from("relative-corral-test.json")));
+        assert!(bare.directory().is_absolute());
+    }
+
+    #[test]
+    fn icon_size_is_clamped_on_normalize() {
+        let (c, _) = load_from(r#"{"Fences":[{"IconSize":-38,"Width":10,"Height":10,"Opacity":150},{"IconSize":999,"Opacity":-5}]}"#);
+        assert_eq!(c.fences[0].icon_size, 16);
+        assert_eq!(c.fences[0].width, crate::layout::MIN_W);
+        assert_eq!(c.fences[0].height, crate::layout::MIN_EXPANDED_H);
+        assert_eq!(c.fences[0].opacity, Some(100));
+        assert_eq!(c.fences[1].icon_size, 128);
+        assert_eq!(c.fences[1].opacity, Some(0));
+    }
+
+    #[test]
+    fn per_fence_appearance_and_monitor_fields_round_trip() {
+        let dir = temp_dir("appearance");
+        let store = ConfigStore::new(Some(dir.join("config.json")));
+        let mut cfg = AppConfig::default();
+        cfg.fences.push(FenceData {
+            title: "Custom".into(),
+            tint: Some("#1B4FB8".into()),
+            opacity: Some(35),
+            blur: Some(BlurMode::Off),
+            title_tint: Some("#0E7C86".into()),
+            monitor_id: Some("MON-2".into()),
+            monitor_name: Some("\\\\.\\DISPLAY2".into()),
+            monitor_x: Some(120),
+            monitor_y: Some(80),
+            ..FenceData::default()
+        });
+        cfg.fences.push(FenceData { title: "Defaulted".into(), ..FenceData::default() });
+        store.save(&cfg);
+        let loaded = store.load();
+        assert_eq!(loaded.fences[0].effective_tint(&loaded), "#1B4FB8");
+        assert_eq!(loaded.fences[0].effective_opacity(&loaded), 35);
+        assert_eq!(loaded.fences[0].effective_blur(&loaded), BlurMode::Off);
+        assert_eq!(loaded.fences[0].title_tint.as_deref(), Some("#0E7C86"));
+        assert_eq!(loaded.fences[0].monitor_id.as_deref(), Some("MON-2"));
+        assert_eq!((loaded.fences[0].monitor_x, loaded.fences[0].monitor_y), (Some(120), Some(80)));
+
+        assert_eq!(loaded.fences[1].effective_tint(&loaded), loaded.tint);
+        assert_eq!(loaded.fences[1].effective_opacity(&loaded), loaded.opacity);
+        assert_eq!(loaded.fences[1].effective_blur(&loaded), loaded.blur);
     }
 }

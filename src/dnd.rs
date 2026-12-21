@@ -12,7 +12,7 @@ use crate::fence::Fence;
 use crate::util::{from_wide, wide};
 use std::cell::Cell;
 use std::ffi::c_void;
-use windows::core::{implement, Ref, Result, BOOL, HRESULT, PCWSTR};
+use windows::core::{implement, Interface, Ref, Result, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::*;
@@ -106,15 +106,27 @@ impl DropTarget_Impl {
         };
         if allowed.0 & want.0 != 0 {
             want
-        } else {
+        } else if allowed.0 & DROPEFFECT_LINK.0 != 0 {
             DROPEFFECT_LINK
+        } else if allowed.0 & DROPEFFECT_COPY.0 != 0 {
+            DROPEFFECT_COPY
+        } else if allowed.0 & DROPEFFECT_MOVE.0 != 0 {
+            DROPEFFECT_MOVE
+        } else {
+            DROPEFFECT_NONE
         }
     }
 }
 
 impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(&self, pdataobj: Ref<'_, IDataObject>, keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        self.kind.set(self.classify(pdataobj.as_ref()));
+        let kind = self.classify(pdataobj.as_ref());
+        self.kind.set(kind);
+        if kind != Kind::None {
+            if let Some(fence) = self.fence() {
+                fence.on_drag_enter();
+            }
+        }
         unsafe { *effect = self.pick(keys, *effect) };
         Ok(())
     }
@@ -126,15 +138,20 @@ impl IDropTarget_Impl for DropTarget_Impl {
 
     fn DragLeave(&self) -> Result<()> {
         self.kind.set(Kind::None);
+        if let Some(fence) = self.fence() {
+            fence.on_drag_leave();
+        }
         Ok(())
     }
 
     fn Drop(&self, pdataobj: Ref<'_, IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        let allowed = unsafe { *effect };
         unsafe { *effect = DROPEFFECT_NONE };
         let Some(fence) = self.fence() else { return Ok(()) };
         let kind = self.classify(pdataobj.as_ref());
         self.kind.set(Kind::None);
         if kind == Kind::None {
+            fence.on_drag_leave();
             return Ok(());
         }
         let index = fence.drop_index_at_screen(pt.x, pt.y);
@@ -149,8 +166,19 @@ impl IDropTarget_Impl for DropTarget_Impl {
             let intake = if keys.0 & MK_CONTROL.0 != 0 { Intake::Copy } else { Intake::Move };
             fence.add_paths(&paths_in(data), Some(index), intake);
         }
-        // Whatever moving or copying there was has been done by us; tell the source it has nothing to do.
-        unsafe { *effect = if kind == Kind::Internal { DROPEFFECT_MOVE } else { DROPEFFECT_LINK } };
+        fence.on_drag_leave();
+        // Whatever moving or copying there was has been done by us; NEVER report DROPEFFECT_MOVE back to an
+        // external source, or the source could delete a file that we only referenced or already moved!
+        let out = if kind == Kind::Internal {
+            DROPEFFECT_MOVE
+        } else if allowed.0 & DROPEFFECT_LINK.0 != 0 {
+            DROPEFFECT_LINK
+        } else if allowed.0 & DROPEFFECT_COPY.0 != 0 {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
+        unsafe { *effect = out };
         Ok(())
     }
 }
@@ -209,6 +237,11 @@ fn file_data_object(paths: &[String]) -> Option<IDataObject> {
         let data = SHCreateShellItemArrayFromIDLists(&consts)
             .ok()
             .and_then(|array| array.BindToHandler::<_, IDataObject>(None::<&IBindCtx>, &BHID_DataObject).ok());
+        if let Some(d) = &data {
+            if let Ok(async_cap) = d.cast::<IDataObjectAsyncCapability>() {
+                let _ = async_cap.SetAsyncMode(false);
+            }
+        }
         for p in pidls {
             CoTaskMemFree(Some(p as *const c_void));
         }
@@ -237,6 +270,7 @@ pub fn start_drag(fence: &Fence, paths: Vec<String>) {
         }
     }
     *app.current_drag.borrow_mut() = None;
+    fence.check_unpeek_after_drag();
     // If the target moved the files away (Explorer, the desktop, the Recycle Bin) they are no longer ours.
     fence.forget_moved_away(&paths);
 }

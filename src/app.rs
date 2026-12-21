@@ -32,7 +32,16 @@ pub const COLOR_PRESETS: [(&str, &str); 10] = [
     ("Purple", "#6A3DB8"),
 ];
 
+pub const OPACITY_LEVELS: [(&str, i32); 5] = [
+    ("Glass (25%)", 25),
+    ("Light (40%)", 40),
+    ("Medium (55%)", 55),
+    ("Heavy (75%)", 75),
+    ("Solid (95%)", 95),
+];
+
 pub const TIMER_SAVE: usize = 1;
+pub const TIMER_DISPLAY_CHANGE: usize = 2;
 
 /// What to do with things that arrive in a fence from outside it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -129,14 +138,42 @@ impl App {
         self.adopt_existing_shortcuts();
 
         let saved = self.config.borrow().fences.clone();
-        for data in saved {
-            self.open_fence(data);
+        let monitors = Self::monitor_slots();
+        let mut park_index = 0usize;
+        let mut backfilled = false;
+        for mut data in saved {
+            let eff_h = if data.rolled_up { layout::px(layout::ROLLED_H, shell::system_scale()) } else { data.height };
+            let resolved = layout::resolve_fence_position(
+                data.x,
+                data.y,
+                data.width,
+                eff_h,
+                data.monitor_id.as_deref(),
+                data.monitor_name.as_deref(),
+                data.monitor_x,
+                data.monitor_y,
+                &monitors,
+                park_index,
+                shell::system_scale(),
+            );
+            if resolved.parked {
+                park_index += 1;
+            }
+            if let Some((mid, mname, mx, my)) = resolved.backfill_monitor {
+                data.monitor_id = Some(mid);
+                data.monitor_name = Some(mname);
+                data.monitor_x = Some(mx);
+                data.monitor_y = Some(my);
+                backfilled = true;
+            }
+            self.open_fence_at(data, resolved.x, resolved.y, resolved.parked);
         }
         if self.fences.borrow().is_empty() {
             self.create_fence("My Fence", None);
+        } else if backfilled {
+            self.request_save();
         }
 
-        self.keep_on_screen();
         self.apply_desktop_icons();
         *self.hook.borrow_mut() = crate::desktop::install_hook(self.msg_hwnd);
     }
@@ -144,6 +181,10 @@ impl App {
     pub fn shutdown(&self) {
         *self.hook.borrow_mut() = None;
         self.save_now();
+        let fences: Vec<Rc<Fence>> = std::mem::take(&mut *self.fences.borrow_mut());
+        for f in fences {
+            f.destroy();
+        }
         // Never leave the user's desktop icons hidden once we are not around to show fences.
         if !crate::desktop::icons_visible() {
             crate::desktop::set_icons_visible(true);
@@ -170,14 +211,122 @@ impl App {
         self.store.save(&cfg);
     }
 
+    fn monitor_slots() -> Vec<layout::MonitorSlot> {
+        shell::all_monitors()
+            .into_iter()
+            .map(|m| layout::MonitorSlot {
+                id: m.id,
+                device_name: m.device_name,
+                work: m.work,
+                is_primary: m.is_primary,
+            })
+            .collect()
+    }
+
     fn open_fence(&self, data: FenceData) -> Option<Rc<Fence>> {
-        let fence = Fence::create(data)?;
+        let (x, y) = (data.x, data.y);
+        self.open_fence_at(data, x, y, false)
+    }
+
+    fn open_fence_at(&self, data: FenceData, screen_x: i32, screen_y: i32, parked: bool) -> Option<Rc<Fence>> {
+        let fence = Fence::create(data, screen_x, screen_y, parked)?;
         let visible = self.model.get().fences_visible;
         if !visible {
             fence.set_visible(false);
         }
         self.fences.borrow_mut().push(fence.clone());
         Some(fence)
+    }
+
+    /// Raises `active` above overlapping sibling fences while keeping EVERY fence at `HWND_BOTTOM`
+    /// behind all normal application windows.
+    pub fn raise_above_siblings(&self, active: &Fence) {
+        let active_hwnd = active.hwnd();
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in fences {
+            if f.hwnd() != active_hwnd && unsafe { IsWindowVisible(f.hwnd()) }.as_bool() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        f.hwnd(),
+                        Some(HWND_BOTTOM),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn refresh_icons(&self) {
+        self.icons.clear_cache();
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in fences {
+            f.render();
+        }
+    }
+
+    /// Reloads `config.json` from disk (triggered by `corral-cli` via the `Corral.Reload` event) and
+    /// reconciles every open fence window in place without needing a restart.
+    pub fn reload_from_disk(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.msg_hwnd), TIMER_SAVE);
+        }
+        let new_cfg = self.store.load();
+        let new_fences = new_cfg.fences.clone();
+        *self.config.borrow_mut() = new_cfg;
+
+        let new_ids: HashSet<String> = new_fences.iter().map(|f| f.id.clone()).collect();
+        // Close fences that were deleted in the new config
+        let removed: Vec<Rc<Fence>> = {
+            let mut list = self.fences.borrow_mut();
+            let mut gone = Vec::new();
+            list.retain(|f| {
+                let keep = new_ids.contains(&f.data.borrow().id);
+                if !keep {
+                    gone.push(f.clone());
+                }
+                keep
+            });
+            gone
+        };
+        for f in removed {
+            f.destroy();
+        }
+
+        // Update existing fences in place or open newly created ones
+        let monitors = Self::monitor_slots();
+        let mut park_index = 0usize;
+        for data in new_fences {
+            let existing = self.fences.borrow().iter().find(|f| f.data.borrow().id == data.id).cloned();
+            let eff_h = if data.rolled_up { layout::px(layout::ROLLED_H, shell::system_scale()) } else { data.height };
+            let resolved = layout::resolve_fence_position(
+                data.x,
+                data.y,
+                data.width,
+                eff_h,
+                data.monitor_id.as_deref(),
+                data.monitor_name.as_deref(),
+                data.monitor_x,
+                data.monitor_y,
+                &monitors,
+                park_index,
+                shell::system_scale(),
+            );
+            if resolved.parked {
+                park_index += 1;
+            }
+            if let Some(fence) = existing {
+                fence.apply_external_data(data, resolved.x, resolved.y, resolved.parked);
+            } else {
+                self.open_fence_at(data, resolved.x, resolved.y, resolved.parked);
+            }
+        }
+
+        self.apply_desktop_icons();
+        self.refresh_backdrops();
     }
 
     pub fn fence_by_hwnd(&self, hwnd: HWND) -> Option<Rc<Fence>> {
@@ -197,22 +346,38 @@ impl App {
     // Creating and removing fences
 
     pub fn create_fence(&self, title: &str, portal: Option<String>) -> Option<Rc<Fence>> {
-        let s = shell::system_scale();
-        let area = shell::primary_work_area();
+        let mon = shell::cursor_pos()
+            .and_then(|(cx, cy)| shell::monitor_for_point(cx, cy))
+            .or_else(|| shell::all_monitors().into_iter().find(|m| m.is_primary));
+        let (area, s, monitor_id, monitor_name) = match mon {
+            Some(m) => (m.work, m.scale, Some(m.id), Some(m.device_name)),
+            None => (shell::primary_work_area(), shell::system_scale(), None, None),
+        };
         let offset = layout::px(34, s) * (self.fences.borrow().len() as i32 % 8);
         let width = layout::px(320, s);
         let height = layout::px(240, s);
+        let (x, y) = layout::clamp_to_work_area(
+            area.left + layout::px(80, s) + offset,
+            area.top + layout::px(80, s) + offset,
+            width,
+            height,
+            area,
+        );
         let data = FenceData {
             title: title.to_string(),
             portal_path: portal,
-            x: area.left + layout::px(80, s) + offset,
-            y: area.top + layout::px(80, s) + offset,
+            x,
+            y,
             width,
             height,
+            monitor_id,
+            monitor_name,
+            monitor_x: Some(x - area.left),
+            monitor_y: Some(y - area.top),
             ..FenceData::default()
         };
         let fence = self.open_fence(data);
-        self.request_save();
+        self.save_now();
         fence
     }
 
@@ -236,7 +401,7 @@ impl App {
                 stuck.push(path);
             }
         }
-        self.request_save();
+        self.save_now();
         if !stuck.is_empty() {
             self.warn_stuck(&stuck);
         }
@@ -244,6 +409,9 @@ impl App {
 
     /// Moves items between fences. The shortcut copies travel with them, so they are not discarded.
     pub fn transfer_items(&self, source: isize, target: &Rc<Fence>, paths: Vec<String>, index: usize) {
+        if target.is_portal() || paths.is_empty() {
+            return;
+        }
         target.add_paths(&paths, Some(index), Intake::AsIs);
         let src = self.fences.borrow().iter().find(|f| f.hwnd().0 as isize == source).cloned();
         if let Some(src) = src {
@@ -251,6 +419,7 @@ impl App {
                 src.remove_paths(&paths, false);
             }
         }
+        self.save_now();
     }
 
     /// True when some fence (other than a portal) holds this exact path.
@@ -335,7 +504,11 @@ impl App {
             let mut adopted: Vec<String> = Vec::new();
             let mut fence_changed = false;
             for item in &fence.items {
-                let kept = self.links.adopt(item, &adopted);
+                let kept = if self.files.is_stored(item) {
+                    item.clone()
+                } else {
+                    self.links.adopt(item, &adopted)
+                };
                 if !kept.eq_ignore_ascii_case(item) {
                     fence_changed = true;
                 }
@@ -395,6 +568,26 @@ impl App {
     pub fn set_fence_tint(&self, fence: &Fence, hex: Option<String>) {
         fence.data.borrow_mut().tint = hex;
         fence.apply_backdrop();
+        fence.render();
+        self.request_save();
+    }
+
+    pub fn set_fence_opacity(&self, fence: &Fence, opacity: Option<i32>) {
+        fence.data.borrow_mut().opacity = opacity.map(|v| v.clamp(0, 100));
+        fence.apply_backdrop();
+        fence.render();
+        self.request_save();
+    }
+
+    pub fn set_fence_blur(&self, fence: &Fence, blur: Option<crate::config::BlurMode>) {
+        fence.data.borrow_mut().blur = blur;
+        fence.apply_backdrop();
+        fence.render();
+        self.request_save();
+    }
+
+    pub fn set_fence_title_tint(&self, fence: &Fence, hex: Option<String>) {
+        fence.data.borrow_mut().title_tint = hex;
         fence.render();
         self.request_save();
     }
@@ -475,20 +668,61 @@ impl App {
         layout::snap(r, mode, &others, shell::work_area_for(r), scale)
     }
 
-    /// Pulls any fence that is off every monitor (an unplugged display) back onto the primary one.
+    /// Reconciles every fence's on-screen position against the currently connected monitors.
+    /// Fences whose home monitor reconnected move back onto that exact monitor; fences whose home
+    /// monitor is temporarily absent are parked on the primary monitor without losing their saved home position.
     pub fn keep_on_screen(&self) {
-        let works = shell::all_work_areas();
-        if works.is_empty() {
+        let monitors = Self::monitor_slots();
+        if monitors.is_empty() {
             return;
         }
-        let primary = shell::primary_work_area();
         let s = shell::system_scale();
         let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        let mut park_index = 0usize;
+        let mut backfilled = false;
         for f in fences {
-            let r = f.rect();
-            if !works.iter().any(|w| w.intersects(&r)) {
-                f.move_to(primary.left + layout::px(60, s), primary.top + layout::px(60, s));
+            let (x, y, w, h, mid, mname, mx, my) = {
+                let d = f.data.borrow();
+                let r = f.rect();
+                (d.x, d.y, d.width, r.height(), d.monitor_id.clone(), d.monitor_name.clone(), d.monitor_x, d.monitor_y)
+            };
+            let resolved = layout::resolve_fence_position(
+                x,
+                y,
+                w,
+                h,
+                mid.as_deref(),
+                mname.as_deref(),
+                mx,
+                my,
+                &monitors,
+                park_index,
+                s,
+            );
+            if resolved.parked {
+                park_index += 1;
+                f.park_at(resolved.x, resolved.y);
+            } else {
+                if let Some((id, name, rx, ry)) = resolved.backfill_monitor {
+                    let mut d = f.data.borrow_mut();
+                    d.monitor_id = Some(id);
+                    d.monitor_name = Some(name);
+                    d.monitor_x = Some(rx);
+                    d.monitor_y = Some(ry);
+                    backfilled = true;
+                }
+                f.restore_to(resolved.x, resolved.y);
             }
+        }
+        if backfilled {
+            self.request_save();
+        }
+    }
+
+    /// Schedules a debounced monitor reconciliation (display topology changes often arrive in bursts).
+    pub fn schedule_display_reconcile(&self) {
+        unsafe {
+            SetTimer(Some(self.msg_hwnd), TIMER_DISPLAY_CHANGE, 600, None);
         }
     }
 
@@ -530,7 +764,14 @@ impl App {
             groups.push((title.to_string(), kept));
         }
 
-        let plan = layout::plan_organize(groups, shell::system_scale(), shell::primary_work_area());
+        let mon = shell::cursor_pos()
+            .and_then(|(cx, cy)| shell::monitor_for_point(cx, cy))
+            .or_else(|| shell::all_monitors().into_iter().find(|m| m.is_primary));
+        let (area, s, monitor_id, monitor_name) = match mon {
+            Some(m) => (m.work, m.scale, Some(m.id), Some(m.device_name)),
+            None => (shell::primary_work_area(), shell::system_scale(), None, None),
+        };
+        let plan = layout::plan_organize(groups, s, area);
         for p in plan {
             self.open_fence(FenceData {
                 title: p.title,
@@ -538,11 +779,15 @@ impl App {
                 y: p.y,
                 width: p.w,
                 height: p.h,
+                monitor_id: monitor_id.clone(),
+                monitor_name: monitor_name.clone(),
+                monitor_x: Some(p.x - area.left),
+                monitor_y: Some(p.y - area.top),
                 items: p.items,
                 ..FenceData::default()
             });
         }
-        self.request_save();
+        self.save_now();
         total
     }
 }

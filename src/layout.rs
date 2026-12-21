@@ -78,8 +78,8 @@ impl ListLayout {
         if !self.area.contains(x, y) {
             return None;
         }
-        let col = (x - self.area.left) / self.cell_w;
-        let row = (y - self.area.top + self.scroll) / self.cell_h;
+        let col = (x - self.area.left) / self.cell_w.max(1);
+        let row = (y - self.area.top + self.scroll) / self.cell_h.max(1);
         if col >= self.cols {
             return None;
         }
@@ -101,6 +101,33 @@ impl ListLayout {
             }
             None => self.count,
         }
+    }
+
+    /// All items whose cell intersects `sel` (in window coordinates).
+    pub fn items_in_rect(&self, sel: Rect) -> Vec<usize> {
+        if sel.width() <= 0 || sel.height() <= 0 {
+            return Vec::new();
+        }
+        (0..self.count).filter(|&i| self.item_rect(i).intersects(&sel)).collect()
+    }
+
+    /// Scroll offset needed so item `i` is visible inside `self.area`, or `self.scroll` if already visible.
+    pub fn scroll_to_item(&self, i: usize) -> i32 {
+        if i >= self.count || self.area.height() <= 0 {
+            return self.scroll;
+        }
+        let row = i as i32 / self.cols;
+        let item_top = row * self.cell_h;
+        let item_bottom = item_top + self.cell_h;
+        let view_h = self.area.height();
+        let next = if item_top < self.scroll {
+            item_top
+        } else if item_bottom > self.scroll + view_h {
+            item_bottom - view_h
+        } else {
+            self.scroll
+        };
+        next.clamp(0, self.max_scroll())
     }
 
     /// The first and last items that can be on screen (for drawing only what is visible).
@@ -127,6 +154,132 @@ impl ListLayout {
         let right = self.area.right + px(LIST_PAD - 1, scale);
         Some(Rect::new(right - w, top, right, top + thumb_h))
     }
+}
+
+pub fn normalized_rect(x1: i32, y1: i32, x2: i32, y2: i32) -> Rect {
+    Rect::new(x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2))
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Monitor-aware fence placement
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorSlot {
+    pub id: String,
+    pub device_name: String,
+    pub work: Rect,
+    pub is_primary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPlacement {
+    pub x: i32,
+    pub y: i32,
+    /// True when the fence's home monitor is currently disconnected, so we temporarily parked it on a
+    /// visible monitor. While parked, saving must NOT overwrite the fence's remembered home monitor/position.
+    pub parked: bool,
+    /// When a legacy config (no monitor_id yet) lands on a visible monitor, we can backfill its home monitor.
+    pub backfill_monitor: Option<(String, String, i32, i32)>,
+}
+
+/// Clamps `(x, y)` so a fence of size `(w, h)` stays reachable inside `work` (at least its title bar and
+/// meaningful width remain on-screen).
+pub fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32, work: Rect) -> (i32, i32) {
+    let max_x = (work.right - w.min(work.width())).max(work.left);
+    let max_y = (work.bottom - h.min(work.height())).max(work.top);
+    (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
+}
+
+/// Resolves where a fence should be placed on screen given its saved data and the currently connected monitors.
+///
+/// * If the fence's remembered `monitor_id` is connected, restores it onto that exact monitor using its saved
+///   monitor-relative offset `(monitor_x, monitor_y)` (clamped inside that monitor's work area).
+/// * If the fence has a `monitor_id` that is NOT currently connected, parks it temporarily on the primary
+///   monitor (staggered by `park_index`) with `parked = true` so its saved home monitor & position survive!
+/// * For older configs with no `monitor_id`, checks `monitor_name` or whether `(x, y, w, h)` intersects any
+///   connected monitor, and backfills the monitor identity when found.
+pub fn resolve_fence_position(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    monitor_id: Option<&str>,
+    monitor_name: Option<&str>,
+    monitor_x: Option<i32>,
+    monitor_y: Option<i32>,
+    monitors: &[MonitorSlot],
+    park_index: usize,
+    scale: f32,
+) -> ResolvedPlacement {
+    if monitors.is_empty() {
+        return ResolvedPlacement { x, y, parked: false, backfill_monitor: None };
+    }
+    let primary = monitors.iter().find(|m| m.is_primary).unwrap_or(&monitors[0]);
+    let saved_rect = Rect::new(x, y, x + w.max(1), y + h.max(1));
+
+    // 1. Exact hardware monitor ID match
+    if let Some(want_id) = monitor_id.filter(|s| !s.trim().is_empty()) {
+        if let Some(mon) = monitors.iter().find(|m| m.id.eq_ignore_ascii_case(want_id)) {
+            let raw_x = monitor_x.map(|rx| mon.work.left + rx).unwrap_or(x);
+            let raw_y = monitor_y.map(|ry| mon.work.top + ry).unwrap_or(y);
+            let (cx, cy) = clamp_to_work_area(raw_x, raw_y, w, h, mon.work);
+            return ResolvedPlacement { x: cx, y: cy, parked: false, backfill_monitor: None };
+        }
+        // Monitor ID was recorded, and that physical monitor is currently absent:
+        // park temporarily on primary without losing the saved home position.
+        let step = px(32, scale);
+        let offset = step * (park_index as i32 % 8);
+        let (cx, cy) = clamp_to_work_area(primary.work.left + px(60, scale) + offset, primary.work.top + px(60, scale) + offset, w, h, primary.work);
+        return ResolvedPlacement { x: cx, y: cy, parked: true, backfill_monitor: None };
+    }
+
+    // 2. Legacy / CLI config without monitor_id: try monitor_name first if relative offsets exist
+    if let Some(want_name) = monitor_name.filter(|s| !s.trim().is_empty()) {
+        if let Some(mon) = monitors.iter().find(|m| m.device_name.eq_ignore_ascii_case(want_name)) {
+            let raw_x = monitor_x.map(|rx| mon.work.left + rx).unwrap_or(x);
+            let raw_y = monitor_y.map(|ry| mon.work.top + ry).unwrap_or(y);
+            let (cx, cy) = clamp_to_work_area(raw_x, raw_y, w, h, mon.work);
+            return ResolvedPlacement {
+                x: cx,
+                y: cy,
+                parked: false,
+                backfill_monitor: Some((mon.id.clone(), mon.device_name.clone(), cx - mon.work.left, cy - mon.work.top)),
+            };
+        }
+    }
+
+    // 3. Legacy config with raw virtual-desktop (x, y): check which connected monitor it overlaps most
+    let best = monitors
+        .iter()
+        .filter_map(|m| {
+            let ix0 = saved_rect.left.max(m.work.left);
+            let iy0 = saved_rect.top.max(m.work.top);
+            let ix1 = saved_rect.right.min(m.work.right);
+            let iy1 = saved_rect.bottom.min(m.work.bottom);
+            if ix1 > ix0 && iy1 > iy0 {
+                Some(((ix1 - ix0) as i64 * (iy1 - iy0) as i64, m))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, m)| m);
+
+    if let Some(mon) = best {
+        return ResolvedPlacement {
+            x,
+            y,
+            parked: false,
+            backfill_monitor: Some((mon.id.clone(), mon.device_name.clone(), x - mon.work.left, y - mon.work.top)),
+        };
+    }
+
+    // 4. Legacy config completely off-screen (e.g. saved while a secondary monitor was connected, now unplugged):
+    // park temporarily on primary without erasing the saved (x, y) in case the monitor comes back.
+    let step = px(32, scale);
+    let offset = step * (park_index as i32 % 8);
+    let (cx, cy) = clamp_to_work_area(primary.work.left + px(60, scale) + offset, primary.work.top + px(60, scale) + offset, w, h, primary.work);
+    ResolvedPlacement { x: cx, y: cy, parked: true, backfill_monitor: None }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -571,5 +724,70 @@ mod tests {
         let l = ListLayout::new(300, 200, 1.0, -40, 3, 0);
         assert!(l.cell_w >= 1 && l.cell_h >= 1);
         let _ = l.hit_item(20, 50);
+    }
+
+    #[test]
+    fn hit_item_never_panics_on_zero_cell_size() {
+        let lay = ListLayout::new(300, 200, 1.0, -38, 1, 0);
+        assert_eq!(lay.hit_item(lay.area.left, lay.area.top), Some(0));
+    }
+
+    // ---- marquee box selection & scroll-to-item ----
+    #[test]
+    fn marquee_selects_items_in_forward_and_reverse_boxes_and_when_scrolled() {
+        let lay = ListLayout::new(440, 270, 1.0, 48, 10, 0);
+        // Columns 0..4 on row 0 (y 31..125) and row 1 (y 125..219)
+        let r = normalized_rect(10, 40, 180, 150);
+        assert_eq!(lay.items_in_rect(r), vec![0, 1, 2, 5, 6, 7]);
+        // Reverse drag produces identical normalized rectangle and selection
+        let rev = normalized_rect(180, 150, 10, 40);
+        assert_eq!(rev, r);
+        assert_eq!(lay.items_in_rect(rev), vec![0, 1, 2, 5, 6, 7]);
+        // Zero-area click selects nothing
+        assert!(lay.items_in_rect(normalized_rect(50, 50, 50, 50)).is_empty());
+
+        // Scrolled list: row 1 is now at the top
+        let scrolled = ListLayout::new(200, 200, 1.0, 48, 12, 94);
+        let hits = scrolled.items_in_rect(normalized_rect(10, 40, 180, 100));
+        assert_eq!(hits, vec![2, 3]);
+    }
+
+    #[test]
+    fn scroll_to_item_brings_offscreen_items_into_view() {
+        let lay = ListLayout::new(200, 200, 1.0, 48, 20, 0);
+        assert_eq!(lay.scroll_to_item(0), 0);
+        let s_end = lay.scroll_to_item(19);
+        assert!(s_end > 0 && s_end <= lay.max_scroll());
+        let scrolled = ListLayout::new(200, 200, 1.0, 48, 20, s_end);
+        assert_eq!(scrolled.scroll_to_item(0), 0);
+    }
+
+    // ---- monitor-aware placement ----
+    #[test]
+    fn monitor_placement_remembers_home_parks_when_unplugged_and_restores_on_reconnect() {
+        let primary = MonitorSlot { id: "MON-A".into(), device_name: "\\\\.\\DISPLAY1".into(), work: Rect::new(0, 0, 1920, 1040), is_primary: true };
+        let secondary_right = MonitorSlot { id: "MON-B".into(), device_name: "\\\\.\\DISPLAY2".into(), work: Rect::new(1920, 0, 3840, 1040), is_primary: false };
+        let secondary_left = MonitorSlot { id: "MON-B".into(), device_name: "\\\\.\\DISPLAY3".into(), work: Rect::new(-1920, 0, 0, 1040), is_primary: false };
+
+        // 1. Both monitors present: restores onto MON-B at its relative offset (200, 150)
+        let r = resolve_fence_position(2120, 150, 320, 240, Some("MON-B"), Some("\\\\.\\DISPLAY2"), Some(200), Some(150), &[primary.clone(), secondary_right.clone()], 0, 1.0);
+        assert_eq!((r.x, r.y, r.parked), (2120, 150, false));
+
+        // 2. MON-B unplugged: parks temporarily on primary without losing MON-B identity; multiple fences stagger
+        let p0 = resolve_fence_position(2120, 150, 320, 240, Some("MON-B"), Some("\\\\.\\DISPLAY2"), Some(200), Some(150), std::slice::from_ref(&primary), 0, 1.0);
+        let p1 = resolve_fence_position(2500, 150, 320, 240, Some("MON-B"), Some("\\\\.\\DISPLAY2"), Some(580), Some(150), std::slice::from_ref(&primary), 1, 1.0);
+        assert!(p0.parked && p1.parked);
+        assert!(primary.work.contains(p0.x, p0.y));
+        assert_ne!((p0.x, p0.y), (p1.x, p1.y), "parked fences should stagger instead of stacking identically");
+
+        // 3. MON-B reconnects on the LEFT (negative coordinates!) and with a different \\.\DISPLAY name:
+        //    hardware ID matches and restores the fence to (-1920 + 200, 150) = (-1720, 150)!
+        let back = resolve_fence_position(2120, 150, 320, 240, Some("MON-B"), Some("\\\\.\\DISPLAY2"), Some(200), Some(150), &[primary.clone(), secondary_left.clone()], 0, 1.0);
+        assert_eq!((back.x, back.y, back.parked), (-1720, 150, false));
+
+        // 4. Legacy config with no monitor_id on secondary monitor backfills monitor_id & relative offsets
+        let legacy = resolve_fence_position(2120, 150, 320, 240, None, None, None, None, &[primary.clone(), secondary_right.clone()], 0, 1.0);
+        assert!(!legacy.parked);
+        assert_eq!(legacy.backfill_monitor, Some(("MON-B".into(), "\\\\.\\DISPLAY2".into(), 200, 150)));
     }
 }

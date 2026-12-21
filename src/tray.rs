@@ -1,7 +1,7 @@
 //! The hidden message window (owns the tray icon, the save timer, and receives notifications posted from
 //! background threads) and the tray menu.
 
-use crate::app::{app, try_app, COLOR_PRESETS, TIMER_SAVE};
+use crate::app::{app, try_app, COLOR_PRESETS, OPACITY_LEVELS, TIMER_DISPLAY_CHANGE, TIMER_SAVE};
 use crate::config::{BlurMode, DoubleClickMode};
 use crate::desktop::WM_APP_DESKTOP_CLICK;
 use crate::icons::WM_APP_ICON;
@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_QUIT: u32 = WM_APP + 3;
+pub const WM_APP_RELOAD: u32 = WM_APP + 6;
 const TRAY_ID: u32 = 1;
 
 thread_local! {
@@ -44,9 +45,8 @@ const T_COLOR_CUSTOM: u32 = 151;
 const T_STARTUP: u32 = 160;
 const T_SETTINGS: u32 = 161;
 const T_FILES: u32 = 163;
+const T_REFRESH_ICONS: u32 = 164;
 const T_EXIT: u32 = 162;
-
-const OPACITY_LEVELS: [(&str, i32); 5] = [("Glass", 25), ("Light", 40), ("Medium", 55), ("Heavy", 75), ("Solid", 95)];
 
 pub fn create_message_window() -> Option<HWND> {
     unsafe {
@@ -100,6 +100,9 @@ pub fn add_tray_icon(hwnd: HWND) {
     let nid = tray_data(hwnd);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        if !nid.hIcon.is_invalid() {
+            let _ = DestroyIcon(nid.hIcon);
+        }
     }
 }
 
@@ -145,15 +148,41 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             quit(hwnd);
             LRESULT(0)
         }
+        WM_APP_RELOAD => {
+            if let Some(a) = try_app() {
+                a.reload_from_disk();
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_SAVE => {
             if let Some(a) = try_app() {
                 a.save_now();
             }
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE => {
+        WM_TIMER if wp.0 == TIMER_DISPLAY_CHANGE => {
+            let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_CHANGE);
             if let Some(a) = try_app() {
                 a.keep_on_screen();
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if let Some(a) = try_app() {
+                a.schedule_display_reconcile();
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE if wp.0 == SPI_SETWORKAREA.0 as usize => {
+            if let Some(a) = try_app() {
+                a.schedule_display_reconcile();
+            }
+            LRESULT(0)
+        }
+        WM_DEVICECHANGE => {
+            // An external drive or volume may have arrived/changed: refresh cached icons.
+            if let Some(a) = try_app() {
+                a.refresh_icons();
             }
             LRESULT(0)
         }
@@ -231,6 +260,7 @@ fn show_menu(hwnd: HWND) {
     m.submenu("Default color", colors);
 
     m.item(T_STARTUP, "Start with Windows", shell::start_with_windows(), true);
+    m.item(T_REFRESH_ICONS, "Refresh icons", false, true);
     m.separator();
     m.item(T_FILES, "Open folder of moved files", false, true);
     m.item(T_SETTINGS, "Open settings folder", false, true);
@@ -293,6 +323,7 @@ fn handle_command(hwnd: HWND, id: u32) {
             }
         }
         T_STARTUP => shell::set_start_with_windows(!shell::start_with_windows()),
+        T_REFRESH_ICONS => app.refresh_icons(),
         T_SETTINGS => shell::open_folder(&app.store.directory()),
         T_FILES => {
             let root = app.files.root().to_path_buf();
