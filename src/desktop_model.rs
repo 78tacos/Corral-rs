@@ -29,7 +29,16 @@ impl DesktopModel {
         self.clean_desktop = !self.fences_visible && also_hide_icons;
     }
 
-    /// Flip the real icons without touching the fences. Always flips and saves the "Hide desktop icons" setting\r\n    /// (and ends any temporary clean desktop). Returns true when the saved setting changed and needs saving.\r\n    pub fn toggle_icons_only(&mut self, hide_icons_setting: &mut bool) -> bool {\r\n        let now_hidden = self.icons_hidden(*hide_icons_setting);\r\n        *hide_icons_setting = !now_hidden;\r\n        self.clean_desktop = false;\r\n        true\r\n    }\r\n\r\n    /// A double-click landed on empty desktop. Shift always means "icons only". Returns true when the saved
+    /// Flip the real icons without touching the fences. Always flips and saves the "Hide desktop icons" setting
+    /// (and ends any temporary clean desktop). Returns true when the saved setting changed and needs saving.
+    pub fn toggle_icons_only(&mut self, hide_icons_setting: &mut bool) -> bool {
+        let now_hidden = self.icons_hidden(*hide_icons_setting);
+        *hide_icons_setting = !now_hidden;
+        self.clean_desktop = false;
+        true
+    }
+
+    /// A double-click landed on empty desktop. Shift always means "icons only". Returns true when the saved
     /// setting changed.
     pub fn on_double_click(&mut self, shift: bool, mode: DoubleClickMode, hide_icons_setting: &mut bool) -> bool {
         if mode == DoubleClickMode::Off {
