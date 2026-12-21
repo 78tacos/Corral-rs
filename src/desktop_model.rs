@@ -17,14 +17,10 @@ impl Default for DesktopModel {
 }
 
 impl DesktopModel {
-    /// Should the real desktop icons be hidden right now? With the fences showing that is the saved
-    /// "Hide desktop icons" setting; while they are away the icons come back unless a clean desktop was asked for.
+    /// Should the real desktop icons be hidden right now? Hiding or showing the fences never changes this on its
+    /// own: it is the saved "Hide desktop icons" setting, plus the temporary clean-desktop state.
     pub fn icons_hidden(&self, hide_icons_setting: bool) -> bool {
-        if self.fences_visible {
-            hide_icons_setting
-        } else {
-            self.clean_desktop
-        }
+        hide_icons_setting || self.clean_desktop
     }
 
     /// Hide or show the fences. `also_hide_icons` only matters when this hides them; showing always clears it.
@@ -33,20 +29,7 @@ impl DesktopModel {
         self.clean_desktop = !self.fences_visible && also_hide_icons;
     }
 
-    /// Flip the real icons without touching the fences. With the fences showing this flips the saved setting
-    /// (so it persists, like the tray checkbox); with them hidden it flips the temporary clean-desktop state.
-    /// Returns true when the saved setting changed and needs saving.
-    pub fn toggle_icons_only(&mut self, hide_icons_setting: &mut bool) -> bool {
-        if self.fences_visible {
-            *hide_icons_setting = !*hide_icons_setting;
-            true
-        } else {
-            self.clean_desktop = !self.clean_desktop;
-            false
-        }
-    }
-
-    /// A double-click landed on empty desktop. Shift always means "icons only". Returns true when the saved
+    /// Flip the real icons without touching the fences. Always flips and saves the "Hide desktop icons" setting\r\n    /// (and ends any temporary clean desktop). Returns true when the saved setting changed and needs saving.\r\n    pub fn toggle_icons_only(&mut self, hide_icons_setting: &mut bool) -> bool {\r\n        let now_hidden = self.icons_hidden(*hide_icons_setting);\r\n        *hide_icons_setting = !now_hidden;\r\n        self.clean_desktop = false;\r\n        true\r\n    }\r\n\r\n    /// A double-click landed on empty desktop. Shift always means "icons only". Returns true when the saved
     /// setting changed.
     pub fn on_double_click(&mut self, shift: bool, mode: DoubleClickMode, hide_icons_setting: &mut bool) -> bool {
         if mode == DoubleClickMode::Off {
@@ -121,14 +104,12 @@ mod tests {
     }
 
     #[test]
-    fn saved_setting_changes_only_when_fences_are_showing() {
+    fn icons_toggle_always_saves_the_setting() {
         let mut m = DesktopModel::default();
         let mut hide = false;
-        assert!(m.toggle_icons_only(&mut hide) && hide, "fences visible -> persisted");
+        assert!(m.toggle_icons_only(&mut hide) && hide);
         m.toggle_fences(false);
-        let before = hide;
-        assert!(!m.toggle_icons_only(&mut hide), "fences hidden -> temporary only");
-        assert_eq!(hide, before);
+        assert!(m.toggle_icons_only(&mut hide) && !hide);
     }
 
     #[test]
@@ -141,11 +122,14 @@ mod tests {
     }
 
     #[test]
-    fn tray_style_toggle_never_hides_real_icons_itself() {
-        let mut m = DesktopModel::default();
-        m.toggle_fences(false);
-        assert!(!m.icons_hidden(true), "hide-icons setting is suspended while the fences are away");
-        m.toggle_fences(false);
-        assert!(m.icons_hidden(true), "and comes back with the fences");
+    fn toggling_fences_never_changes_the_real_icons() {
+        for setting in [false, true] {
+            let mut m = DesktopModel::default();
+            let before = m.icons_hidden(setting);
+            m.toggle_fences(false);
+            assert_eq!(m.icons_hidden(setting), before, "hiding fences, setting={setting}");
+            m.toggle_fences(false);
+            assert_eq!(m.icons_hidden(setting), before, "showing fences, setting={setting}");
+        }
     }
 }

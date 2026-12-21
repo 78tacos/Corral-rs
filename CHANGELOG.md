@@ -2,6 +2,12 @@
 
 All notable changes to Corral. The version number lives in `Cargo.toml`.
 
+## 2.2.1
+
+**Bug fix: fences no longer swap with your desktop icons.**
+
+- **Hide / show fences leaves the real icons alone.** Previously, with "Hide desktop icons" on, showing the fences hid your desktop icons (and hiding them brought the icons back), so you could not drag icons into a fence. Showing or hiding fences now never changes icon visibility. Shift + double-click and the icons-only and both modes work as before, and the icons toggle always saves the setting.
+
 ## 2.2.0
 
 **Monitor memory, per-fence styling, marquee box selection, `corral-cli` for agent auto-sorting, and reliability fixes.**
