@@ -2,6 +2,12 @@
 
 All notable changes to Corral. The version number lives in `Cargo.toml`.
 
+## 2.2.2
+
+**Bug fix: Refresh icons clears out entries whose file is gone.**
+
+- **Refresh icons now syncs with Corral's folders.** If a file, folder or shortcut that Corral stores (in its Files or Links folder) is moved or deleted outside Corral, for example cut and pasted elsewhere in Explorer, **Refresh icons** (fence menu or tray) now removes its leftover entry instead of leaving a ghost icon that cannot be opened or deleted. Items that only point to somewhere else are never removed.
+
 ## 2.2.1
 
 **Bug fix: fences no longer swap with your desktop icons.**
