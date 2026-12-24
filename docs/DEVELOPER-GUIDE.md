@@ -52,15 +52,15 @@ used) so upgrades replace it in place.
 | File | Responsibility |
 |---|---|
 | `main.rs` | Entry point. Command line (`--config`, `--quit`), the single-instance mutex, the quit event and its listener thread, OLE initialisation, the panic hook that restores the desktop icons, the message loop. |
-| `app.rs` | `App`: every `Fence`, the `AppConfig`, saving (debounced), creating/removing fences, moving items between fences, snapping, keeping fences on screen, *Organize desktop*, and the fence/icon visibility rules (using `DesktopModel`). Held in a thread-local; reach it with `app()`. |
-| `fence.rs` | `Fence`: one fence window. Window class and procedure, drawing (`paint`), mouse input, move/resize/roll-up/peek, scrolling, selection, the item and fence context menus, portal watching. |
+| `app.rs` | `App`: every `Fence`, the `AppConfig`, saving (debounced), creating/removing Corral modules, moving items between Corral modules, snapping, keeping Corral modules on screen, *Organize desktop*, and the Corral module/icon visibility rules (using `DesktopModel`). Held in a thread-local; reach it with `app()`. |
+| `fence.rs` | `Fence`: one Corral module window. Window class and procedure, drawing (`paint`), mouse input, move/resize/roll-up/peek, scrolling, selection, the item and Corral module context menus, portal watching. |
 | `render.rs` | Direct2D + DirectWrite (`Gfx`, `Painter`), the `Surface` (32-bit DIB), and `present` (`UpdateLayeredWindow`). |
 | `icons.rs` | `IconService`: shell icons/thumbnails loaded on a dedicated STA thread, cached by (path, pixel size). |
-| `dnd.rs` | OLE drag and drop: `IDropTarget` for fences, `IDropSource` and a shell data object for dragging out. |
+| `dnd.rs` | OLE drag and drop: `IDropTarget` for Corral modules, `IDropSource` and a shell data object for dragging out. |
 | `desktop.rs` | The real desktop: showing/hiding the icon list, the low-level mouse hook, UI Automation "is that an icon?" test. |
 | `tray.rs` | The hidden message window (tray icon, save timer, messages posted from other threads) and the tray menu. |
 | `layout.rs` | **Pure** geometry and list logic: item grid, hit-testing, drop index, zones, drag/resize maths, snapping, reordering, desktop categories and the organize plan. |
-| `desktop_model.rs` | **Pure** state machine for which of {fences, real icons} are visible. |
+| `desktop_model.rs` | **Pure** state machine for which of {Corral modules, real icons} are visible. |
 | `config.rs` | Settings model (`AppConfig`, `FenceData`), `ConfigStore` (load/save, upgrade, `.bad` backup), the log. |
 | `link_store.rs` | Corral's private copies of shortcut files, recycling, shortcut-target resolution. |
 | `shell.rs` | Display names, opening items, properties, folder and colour pickers, the Run registry key, special folders, monitor work areas, DPI. |
@@ -81,7 +81,7 @@ used) so upgrades replace it in place.
         +--------------------------+---------------------------+
         |                          |                           |
      tray.rs                    app.rs  <--- thread-local ---  desktop.rs
- (message window,            (App: fences, config,           (mouse hook,
+ (message window,            (App: modules, config,           (mouse hook,
   tray icon + menu)           links, gfx, icons,               UI Automation,
         |                     DesktopModel)                    icon-list show/hide)
         |                          |
@@ -101,11 +101,11 @@ blocking it, and talk back by posting a window message to the hidden message win
 | Icon loader (STA) | shell COM calls can be slow | `WM_APP_ICON` |
 | Quit listener | waits on the named `Corral.Quit` event | `WM_APP_QUIT` |
 | Desktop double-click check (short-lived) | UI Automation call is too slow for a hook callback | `WM_APP_DESKTOP_CLICK` |
-| Portal watcher (one per portal) | `FindFirstChangeNotification` blocks | `WM_APP_PORTAL` to the fence |
+| Portal watcher (one per portal) | `FindFirstChangeNotification` blocks | `WM_APP_PORTAL` to the Corral module |
 
 **Shared state.** `App` lives in a thread-local (`app::app()`), and holds its parts in `RefCell`/`Cell`. Each
 `Fence` owns its `FenceData` and UI state the same way and is reached from its window through the window's
-`GWLP_USERDATA` (an `Rc<Fence>` leaked at creation and released at `WM_NCDESTROY`).
+`GWLP_USERDATA` (an `Rc<module>` leaked at creation and released at `WM_NCDESTROY`).
 
 > **The one rule that keeps this safe:** never hold a `RefCell` borrow across a call that can re-enter the
 > program (any Win32 call that sends messages: `SetWindowPos`, `DestroyWindow`, `DoDragDrop`, `TrackPopupMenu`,
@@ -114,7 +114,7 @@ blocking it, and talk back by posting a window message to the hidden message win
 
 **State ownership.** The windows are authoritative for what is on screen; `FenceData` is plain data.
 `Fence::capture_bounds` copies the window position into the data just before saving, and `App::save_now`
-rebuilds `config.fences` from the live fences and writes the file atomically.
+rebuilds `config.fences` from the live Corral modules and writes the file atomically.
 
 ---
 
@@ -122,7 +122,7 @@ rebuilds `config.fences` from the live fences and writes the file atomically.
 
 ### 4.1 Rendering: why a layered window
 
-A fence needs: per-pixel alpha (translucent highlights, icons with soft edges, antialiased text), the Windows
+A Corral module needs: per-pixel alpha (translucent highlights, icons with soft edges, antialiased text), the Windows
 **acrylic** blur behind it, correct mouse input everywhere, and no taking focus. `examples/spike.rs` tried the two
 plausible Win32 techniques side by side and captured the *real screen* (not `PrintWindow`, which lied):
 
@@ -131,9 +131,9 @@ plausible Win32 techniques side by side and captured the *real screen* (not `Pri
 | Normal window + `DwmExtendFrameIntoClientArea` + `BeginBufferedPaint` (32-bit DIB) | **Broken.** No acrylic at all (the app behind showed through sharp), most of the drawing missing, and fully transparent areas were click-through. |
 | `WS_EX_LAYERED` + `UpdateLayeredWindow(ULW_ALPHA)` of a 32-bit premultiplied DIB | **Works.** Acrylic blur and tint, rounded corners, correct alpha for everything, text and shadows. Clicks work provided no pixel is fully transparent. |
 
-So each fence is a layered window. Per frame (`Fence::render`):
+So each Corral module is a layered window. Per frame (`Fence::render`):
 
-1. Make sure the fence's `Surface` (a top-down 32-bit DIB in a memory DC) matches the window size.
+1. Make sure the Corral module's `Surface` (a top-down 32-bit DIB in a memory DC) matches the window size.
 2. `Gfx::begin` binds the single shared `ID2D1DCRenderTarget` (premultiplied BGRA, 96 dpi, grayscale text AA) to
    that DC and **clears to alpha 1/255, not 0**. A layered window treats alpha 0 as click-through, so the whole
    surface carries an invisible-but-nonzero alpha; the acrylic underneath is unaffected.
@@ -157,12 +157,12 @@ no-op if it is missing. Its gradient colour is `0xAABBGGRR`: the tint plus an al
 
 ### 4.3 Desktop-layer behavior
 
-A fence is a top-level `WS_POPUP` window with `WS_EX_TOOLWINDOW` (no Alt-Tab entry) and `WS_EX_NOACTIVATE`.
+A Corral module is a top-level `WS_POPUP` window with `WS_EX_TOOLWINDOW` (no Alt-Tab entry) and `WS_EX_NOACTIVATE`.
 `WM_MOUSEACTIVATE` returns `MA_NOACTIVATE`, and `WM_WINDOWPOSCHANGING` rewrites any z-order change to
-`HWND_BOTTOM`, so nothing (including `ShowWindow`) can raise a fence above normal windows. Fences are not
+`HWND_BOTTOM`, so nothing (including `ShowWindow`) can raise a Corral module above normal windows. Corral modules are not
 children of the desktop (that is fragile across Windows builds); the cost is that a maximized window covers them.
 
-Being never-active, a fence never gets keyboard focus, which is why renaming uses a separate dialog.
+Being never-active, a Corral module never gets keyboard focus, which is why renaming uses a separate dialog.
 
 ### 4.4 Coordinates and DPI
 
@@ -181,7 +181,7 @@ There are no child controls: `fence.rs` hit-tests itself using the pure function
   sizes), optionally `layout::snap` (screen edges and neighbours, 10px threshold and 8px gap, scaled), and calls
   `set_rect`. Grips are 5px on the sides and bottom, 3px on top, 10px at corners.
 - **Roll-up and peek.** `FenceData.height` is always the *expanded* height; rolling up only changes the window
-  height. Peek is a transient flag set on mouse-move over a rolled-up fence and cleared by a 350 ms timer after
+  height. Peek is a transient flag set on mouse-move over a rolled-up Corral module and cleared by a 350 ms timer after
   `WM_MOUSELEAVE` (unless the cursor is back, a menu is open or an item drag is running). `capture_bounds` does
   not overwrite the height while rolled up or peeking.
 - **Selection.** Click selects, Ctrl toggles, Shift selects a range from the anchor. A plain press on an
@@ -202,22 +202,22 @@ process never exits mid-shell-call (this fixed a nondeterministic exit code, see
 
 **Desktop items are moved in.** `file_store.rs` (`FileStore`) owns `%LOCALAPPDATA%\Corral\Files` (override:
 `FilesFolder` in the config; with `--config` it defaults to `Files` beside that config so tests never share it).
-`App::take(source, existing, Intake)` decides what a fence keeps for something that arrives: a path already in
-either store is kept; a direct child of the user's or the shared desktop that no fence already holds
+`App::take(source, existing, Intake)` decides what a Corral module keeps for something that arrives: a path already in
+either store is kept; a direct child of the user's or the shared desktop that no Corral module already holds
 (`App::will_move_in`) is moved in (`Intake::Move`, a rename) or copied in (`Intake::Copy`, Ctrl held); on any error
-it falls back to `LinkStore::adopt` below. `Intake::AsIs` (fence-to-fence transfers) skips all of it, so dragging
-between fences can never move files. A rename that crosses drives (`ERROR_NOT_SAME_DEVICE`) becomes
+it falls back to `LinkStore::adopt` below. `Intake::AsIs` (module-to-module transfers) skips all of it, so dragging
+between Corral modules can never move files. A rename that crosses drives (`ERROR_NOT_SAME_DEVICE`) becomes
 `copy_recursive` followed by the Recycle Bin for the original, never a bare delete; a failed copy removes the
-partial result. Items leave the store through `App::release_if_unused` (called by "Remove from fence", "Move back to
-desktop" and *Remove this fence*): a stored file is moved to the desktop under a free name (`give_back`), a
-`Links` copy is recycled, a plain reference is left alone, and a file that cannot be put back stays in the fence
-(or, for a removed fence, in the store) with a message saying where it is.
+partial result. Items leave the store through `App::release_if_unused` (called by "Remove from Corral module", "Move back to
+desktop" and *Remove this Corral module*): a stored file is moved to the desktop under a free name (`give_back`), a
+`Links` copy is recycled, a plain reference is left alone, and a file that cannot be put back stays in the Corral module
+(or, for a removed Corral module, in the store) with a message saying where it is.
 
 **Shortcuts are copied.** Everything that is *not* moved in (a drop from outside the desktop, the one-time
 upgrade `App::adopt_existing_shortcuts`, and the fallback above) goes through `LinkStore::adopt`. For a `.lnk`, `.url` or
 `.appref-ms` it returns a private copy in `%APPDATA%\Corral\Links` (reusing an identical copy already in the
-fence, numbering name clashes `Name (2).lnk`, clearing a read-only flag); for anything else, or if copying fails,
-the original path. `FenceData.items` stores the copy, so deleting the original cannot break the fence. Items
+Corral module, numbering name clashes `Name (2).lnk`, clearing a read-only flag); for anything else, or if copying fails,
+the original path. `FenceData.items` stores the copy, so deleting the original cannot break the Corral module. Items
 leaving for good go to the Recycle Bin (`SHFileOperationW`, `FOF_ALLOWUNDO`) via `App::release_if_unused`;
 `App::transfer_items` removes from the source with `discard = false` so copies move with their items. Note that
 two separately created `.lnk` files are never byte-identical (Windows stamps each), so duplicate detection is by
@@ -227,14 +227,14 @@ content of the *same* file, not by name or target.
 
 `dnd.rs` uses the `#[implement]` macro for `IDropTarget` and `IDropSource`.
 
-- **In.** Each fence registers a drop target. A drag is accepted if the fence is not a portal and either a drag
-  started in one of our fences (`App.current_drag`, kind `Internal`) or the data object has `CF_HDROP`, which is
+- **In.** Each Corral module registers a drop target. A drag is accepted if the Corral module is not a portal and either a drag
+  started in one of our Corral modules (`App.current_drag`, kind `Internal`) or the data object has `CF_HDROP`, which is
   classified `Desktop` (at least one path will be moved in) or `Other`. The effect *shown* while dragging is
   Move (internal and desktop items; Copy with Ctrl) or Link; on drop it is always `DROPEFFECT_MOVE` for internal
   drags and `DROPEFFECT_LINK` for outside files, because **Corral does the moving itself**: reporting Move for a
   file we already moved would let the source delete it again, and Link gives it nothing to do. On drop, the insertion index comes from `ListLayout::drop_index` (left half of an item
-  inserts before it, right half after, empty space appends). Same-fence drops reorder (`layout::move_within`),
-  cross-fence drops transfer, outside files are added.
+  inserts before it, right half after, empty space appends). Same-module drops reorder (`layout::move_within`),
+  cross-module drops transfer, outside files are added.
 - **Out.** After the drag threshold, the selected paths become the shell's own data object
   (`SHParseDisplayName` -> `SHCreateShellItemArrayFromIDLists` -> `BindToHandler(BHID_DataObject)`), so Explorer
   and other apps understand it. `DoDragDrop` is offered `Move | Copy | Link` only when every dragged path is in the
@@ -248,14 +248,14 @@ content of the *same* file, not by name or target.
 The desktop icons are a `SysListView32` inside `SHELLDLL_DefView`, a child of `Progman` (or, after the
 wallpaper-slideshow reshuffle, of a `WorkerW`). `desktop.rs` finds it and uses `ShowWindow(SW_HIDE/SW_SHOW)`.
 
-Which of {fences, icons} are visible is the pure `DesktopModel` (`desktop_model.rs`):
+Which of {Corral modules, icons} are visible is the pure `DesktopModel` (`desktop_model.rs`):
 
 ```
 icons hidden = fences_visible ? config.hide_desktop_icons : clean_desktop
 ```
 
-`clean_desktop` only matters while the fences are hidden. `toggle_icons_only` flips the saved setting when the
-fences are showing (so it persists, like the tray checkbox) and the temporary `clean_desktop` when they are not.
+`clean_desktop` only matters while the Corral modules are hidden. `toggle_icons_only` flips the saved setting when the
+Corral modules are showing (so it persists, like the tray checkbox) and the temporary `clean_desktop` when they are not.
 `on_double_click(shift, mode)` implements the modes (`Off`, `Fences`, `Icons`, `Both`); Shift always means icons
 only. `App` applies the result with `show_fences` and `apply_desktop_icons`, and `shutdown` always shows the icons.
 
@@ -279,13 +279,13 @@ A second launch exits; with `--quit` it first signals the event. A listener thre
 `load` copies an unreadable file to `config.json.bad` and starts from defaults, accepts a UTF-8 BOM, and runs
 `AppConfig::normalize` to convert the legacy double-click booleans. Saves are debounced (500 ms timer on the
 message window) and forced at shutdown. `App::keep_on_screen` (at start and on `WM_DISPLAYCHANGE`) moves any
-fence that is on no monitor back onto the primary one.
+Corral module that is on no monitor back onto the primary one.
 
 ### 4.11 Menus and dialogs
 
 `menu::Menu` wraps `CreatePopupMenu`, with colour-swatch items (a 32-bit DIB per swatch, freed with the menu).
 Menus are owned by the **hidden message window**, which is a normal top-level window: owning one by a
-no-activate fence makes the menu fail to dismiss when you click elsewhere. `dialogs::input_dialog` is a modal
+no-activate Corral module makes the menu fail to dismiss when you click elsewhere. `dialogs::input_dialog` is a modal
 window made of native controls with its own message loop (using `IsDialogMessageW`), and deliberately never calls
 `PostQuitMessage` unless it receives a real `WM_QUIT`.
 
@@ -300,34 +300,34 @@ are ignored; missing ones take the defaults below. The shape is identical to the
 
 | Property | Type | Default | Meaning |
 |---|---|---|---|
-| `Locked` | bool | `false` | Block moving and resizing fences |
-| `HideDesktopIcons` | bool | `false` | Hide the real desktop icons while fences are visible |
-| `SnapToEdges` | bool | `true` | Snap to work-area edges and other fences |
-| `PeekOnHover` | bool | `true` | Rolled-up fences open while hovered |
+| `Locked` | bool | `false` | Block moving and resizing Corral modules |
+| `HideDesktopIcons` | bool | `false` | Hide the real desktop icons while Corral modules are visible |
+| `SnapToEdges` | bool | `true` | Snap to work-area edges and other Corral modules |
+| `PeekOnHover` | bool | `true` | Rolled-up Corral modules open while hovered |
 | `DoubleClickAction` | string | `"Fences"` | What a plain double-click on empty desktop does: `"Off"`, `"Fences"`, `"Icons"` or `"Both"`. Shift + double-click always toggles the icons only, unless this is `"Off"` |
-| `Blur` | string | `"Frosted"` | `"Off"` (the fence paints its own tint, no system backdrop), `"Soft"` (`ACCENT_ENABLE_BLURBEHIND`) or `"Frosted"` (acrylic). The blur radius is fixed by Windows |
-| `FilesFolder` | string or absent | absent | Where files moved into fences are kept. Default `%LOCALAPPDATA%\Corral\Files` (machine-local on purpose: a roaming profile should not carry big files) |
+| `Blur` | string | `"Frosted"` | `"Off"` (the Corral module paints its own tint, no system backdrop), `"Soft"` (`ACCENT_ENABLE_BLURBEHIND`) or `"Frosted"` (acrylic). The blur radius is fixed by Windows |
+| `FilesFolder` | string or absent | absent | Where files moved into Corral modules are kept. Default `%LOCALAPPDATA%\Corral\Files` (machine-local on purpose: a roaming profile should not carry big files) |
 | `Opacity` | int 0-100 | `55` | Tint strength over the blur (menu presets: 25, 40, 55, 75, 95) |
-| `Tint` | string `#RRGGBB` | `#12141A` | Default fence colour |
-| `Fences` | array | `[]` | The fences, in creation order |
+| `Tint` | string `#RRGGBB` | `#12141A` | Default Corral module colour |
+| `Fences` | array | `[]` | The Corral modules, in creation order |
 
 Files from 1.0/1.1 used two booleans, `DoubleClickDesktop` and `DoubleClickHidesIcons`. They are still **read** and
 converted on load by `AppConfig::normalize` (`DoubleClickDesktop: false` becomes `Off`, otherwise
 `DoubleClickHidesIcons: true` becomes `Both`, otherwise `Fences`) and are never written back. An unknown mode name
 makes the whole file unreadable: it is copied to `config.json.bad` and defaults are used.
 
-### Each fence (`FenceData`)
+### Each Corral module (`FenceData`)
 
 | Property | Type | Default | Meaning |
 |---|---|---|---|
 | `Id` | string | new GUID | Unique id (32 hex digits; not currently used for lookups) |
-| `Title` | string | `New Fence` | Title bar text |
+| `Title` | string | `New Corral module` | Title bar text |
 | `X`, `Y` | int | 0 | Top-left, **physical pixels**, virtual-desktop coordinates |
 | `Width`, `Height` | int | 320, 240 | **Physical pixels**. `Height` is the *expanded* height |
 | `RolledUp` | bool | `false` | Collapsed to the title bar |
 | `IconSize` | int | `48` | 32, 48 or 64 |
-| `Tint` | string or null | `null` | Per-fence colour; `null` uses the top-level `Tint` |
-| `PortalPath` | string or null | `null` | If set, the fence mirrors this folder and `Items` is ignored |
+| `Tint` | string or null | `null` | Per-module colour; `null` uses the top-level `Tint` |
+| `PortalPath` | string or null | `null` | If set, the Corral module mirrors this folder and `Items` is ignored |
 | `Items` | string[] | `[]` | Full paths of the items in display order. Shortcuts point into `Links\`; files and folders point at their real location |
 
 Edit the file only while Corral is not running (it rewrites the file on changes and on exit).
@@ -383,12 +383,12 @@ retrying, because a copy that started a moment ago may not be listening yet) and
 
 | Script | What it verifies | Side effects |
 |---|---|---|
-| `smoke.ps1 -Exe <exe> -OutDir <dir>` | Starts the app on a throwaway config (colored fences, a rolled-up one, a portal) and saves a `PrintWindow` PNG per fence. | Briefly stops your Corral. |
-| `interact-test.ps1 -Exe <exe> -WorkDir <dir>` | Roll-up/unroll, move, resize, the right-click menu opens/closes, the **keyboard rename flow**, and **dragging an item from one fence to another** (OLE). 17 checks. | Minimizes your windows, moves and clicks the mouse for about a minute. Keystrokes are sent only after the menu/dialog is confirmed on screen. |
-| `desktop-toggle-test.ps1 -Exe <exe> -WorkDir <dir>` | The desktop double-click and Shift + double-click gestures in all four modes, checking the real icon list and fence windows after each of 18 steps. | Minimizes your windows, moves and clicks the mouse for about a minute. |
-| `files-test.ps1 -Exe <exe> -WorkDir <dir>` | With real Explorer drags and throwaway `corral-livetest-*` files on your desktop: a file and a folder are moved into the fence (gone from the desktop, present in the store), Ctrl copies, moving between fences leaves the store alone, dragging out onto the desktop moves the file back, and the item menu's "Move back to desktop" works; the saved config points at the store. | Minimizes your windows, uses the mouse for about a minute, briefly stops your Corral. Cleans up its desktop files. |
+| `smoke.ps1 -Exe <exe> -OutDir <dir>` | Starts the app on a throwaway config (colored Corral modules, a rolled-up one, a portal) and saves a `PrintWindow` PNG per Corral module. | Briefly stops your Corral. |
+| `interact-test.ps1 -Exe <exe> -WorkDir <dir>` | Roll-up/unroll, move, resize, the right-click menu opens/closes, the **keyboard rename flow**, and **dragging an item from one Corral module to another** (OLE). 17 checks. | Minimizes your windows, moves and clicks the mouse for about a minute. Keystrokes are sent only after the menu/dialog is confirmed on screen. |
+| `desktop-toggle-test.ps1 -Exe <exe> -WorkDir <dir>` | The desktop double-click and Shift + double-click gestures in all four modes, checking the real icon list and Corral module windows after each of 18 steps. | Minimizes your windows, moves and clicks the mouse for about a minute. |
+| `files-test.ps1 -Exe <exe> -WorkDir <dir>` | With real Explorer drags and throwaway `corral-livetest-*` files on your desktop: a file and a folder are moved into the Corral module (gone from the desktop, present in the store), Ctrl copies, moving between Corral modules leaves the store alone, dragging out onto the desktop moves the file back, and the item menu's "Move back to desktop" works; the saved config points at the store. | Minimizes your windows, uses the mouse for about a minute, briefly stops your Corral. Cleans up its desktop files. |
 | `portal-test.ps1 -Exe <exe> -WorkDir <dir>` | A portal follows its folder live (add, delete) and Windows registered a tray icon. | Briefly stops your Corral. |
-| `e2e-copy-test.ps1 -Exe <exe> -WorkDir <dir> [-RealConfig <file>]` | A shortcut in a fence is copied at startup and survives deleting the original and a restart; optional dry run of the upgrade on a *copy* of a real config. | Briefly stops your Corral. Never touches the real config. |
+| `e2e-copy-test.ps1 -Exe <exe> -WorkDir <dir> [-RealConfig <file>]` | A shortcut in a Corral module is copied at startup and survives deleting the original and a restart; optional dry run of the upgrade on a *copy* of a real config. | Briefly stops your Corral. Never touches the real config. |
 | `capture.ps1`, `screen-check.ps1` | Helpers: `PrintWindow` capture; photograph the real screen region and click-test a window. | None beyond running a program. |
 | `make-icon.ps1` | Draws `resources\corral.ico` (nine sizes) in code. | Overwrites the icon in `-OutDir`. |
 
@@ -460,11 +460,11 @@ and sign `target\release\corral.exe` first.
 
 **Limits**
 
-- Fences are bottom-most top-level windows, not desktop children, so a maximized window covers them.
-- Transparency strength is app-wide, not per fence.
-- No multiple pages, search or keyboard navigation (fences never take focus).
+- Corral modules are bottom-most top-level windows, not desktop children, so a maximized window covers them.
+- Transparency strength is app-wide, not per Corral module.
+- No multiple pages, search or keyboard navigation (Corral modules never take focus).
 - The item context menu is a curated set, not the full Explorer menu with shell extensions.
-- The acrylic API is undocumented; if a future Windows build removes it, fences lose the blur but still work.
+- The acrylic API is undocumented; if a future Windows build removes it, Corral modules lose the blur but still work.
 - Geometry is stored in physical pixels, so a different resolution or scale may need re-arranging.
 - Hidden desktop icons cannot be restored if the process is force-killed; every normal exit path restores them.
 - The exe and installer are unsigned.
@@ -473,7 +473,7 @@ and sign `target\release\corral.exe` first.
 
 **Ideas**
 
-- Per-fence transparency; pages or tabs; keyboard navigation via a "focus mode".
+- Per-module transparency; pages or tabs; keyboard navigation via a "focus mode".
 - A real shell context menu (`IContextMenu`) for items.
 - Auto-organize rules for new desktop files.
 - Per-monitor layouts that follow the display configuration.

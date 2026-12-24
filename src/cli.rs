@@ -229,7 +229,7 @@ impl Ctx {
     fn find_fence_index(&self, selector: &str) -> Result<usize, String> {
         let q = selector.trim();
         if q.is_empty() {
-            return Err("empty fence selector".to_string());
+            return Err("empty Corral module selector".to_string());
         }
         // 1. Exact ID match
         if let Some(idx) = self.config.fences.iter().position(|f| f.id.eq_ignore_ascii_case(q)) {
@@ -248,7 +248,7 @@ impl Ctx {
             return Ok(title_matches[0]);
         }
         if title_matches.len() > 1 {
-            return Err(format!("multiple fences share title \"{q}\"; specify the fence ID instead"));
+            return Err(format!("multiple Corral modules share title \"{q}\"; specify the Corral module ID instead"));
         }
         // 3. Unique ID prefix match
         let prefix_matches: Vec<usize> = self
@@ -262,7 +262,7 @@ impl Ctx {
         if prefix_matches.len() == 1 {
             return Ok(prefix_matches[0]);
         }
-        Err(format!("no fence matching \"{q}\""))
+        Err(format!("no Corral module matching \"{q}\""))
     }
 }
 
@@ -547,7 +547,7 @@ fn cmd_status<W: Write>(ctx: &Ctx, out: &mut W) -> Result<(), String> {
         let _ = writeln!(out, "Corral running: {}", if running { "yes" } else { "no" });
         let _ = writeln!(out, "Config:         {}", ctx.store.path().display());
         let _ = writeln!(out, "Files folder:   {}", ctx.files.root().display());
-        let _ = writeln!(out, "Fences:         {} ({} items)", ctx.config.fences.len(), fenced_items);
+        let _ = writeln!(out, "Corral modules: {} ({} items)", ctx.config.fences.len(), fenced_items);
         let _ = writeln!(out, "Desktop items:  {} unorganized", desktop.len());
         let _ = writeln!(out, "Monitors:       {}", monitors.len());
         let _ = writeln!(out, "Default style:  blur={:?} opacity={}% tint={}", ctx.config.blur, ctx.config.opacity, ctx.config.tint);
@@ -600,7 +600,7 @@ fn cmd_list<W: Write>(ctx: &Ctx, out: &mut W) -> Result<(), String> {
     if ctx.json {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "fences": list })).unwrap());
     } else if list.is_empty() {
-        let _ = writeln!(out, "No fences.");
+        let _ = writeln!(out, "No Corral modules.");
     } else {
         for f in &list {
             let kind = f.portal_path.as_deref().map(|p| format!(" [portal: {p}]")).unwrap_or_else(|| format!(" ({} items)", f.item_count));
@@ -624,7 +624,7 @@ fn cmd_list<W: Write>(ctx: &Ctx, out: &mut W) -> Result<(), String> {
 }
 
 fn cmd_show<W: Write>(ctx: &Ctx, args: &[String], out: &mut W) -> Result<(), String> {
-    let selector = args.first().ok_or("usage: corral-cli show <fence>")?;
+    let selector = args.first().ok_or("usage: corral-cli show <module>")?;
     let idx = ctx.find_fence_index(selector)?;
     let summary = summarize_fence(&ctx.config.fences[idx]);
     if ctx.json {
@@ -741,14 +741,14 @@ fn cmd_create<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(
     if ctx.json {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "reloaded": reloaded, "fence": summary })).unwrap());
     } else {
-        let _ = writeln!(out, "Created fence \"{}\" ({})", summary.title, summary.id);
+        let _ = writeln!(out, "Created Corral module \"{}\" ({})", summary.title, summary.id);
     }
     Ok(())
 }
 
 fn cmd_update<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: corral-cli update <fence> [--title T --x N --y N --width N --height N --monitor M --tint #RRGGBB|default --opacity N|default --blur off|soft|frosted|default --title-tint #RRGGBB|default --icon-size N --rolled-up true|false]".into());
+        return Err("usage: corral-cli update <module> [--title T --x N --y N --width N --height N --monitor M --tint #RRGGBB|default --opacity N|default --blur off|soft|frosted|default --title-tint #RRGGBB|default --icon-size N --rolled-up true|false]".into());
     }
     let idx = ctx.find_fence_index(&args[0])?;
     let monitors = shell::all_monitors();
@@ -842,17 +842,17 @@ fn cmd_update<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(
     if ctx.json {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "reloaded": reloaded, "fence": summary })).unwrap());
     } else {
-        let _ = writeln!(out, "Updated fence \"{}\" ({})", summary.title, summary.id);
+        let _ = writeln!(out, "Updated Corral module \"{}\" ({})", summary.title, summary.id);
     }
     Ok(())
 }
 
 fn cmd_delete<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: corral-cli delete <fence> [--keep-files]".into());
+        return Err("usage: corral-cli delete <module> [--keep-files]".into());
     }
     let keep_files = args.iter().any(|a| a == "--keep-files");
-    let selector = args.iter().find(|a| !a.starts_with("--")).ok_or("missing fence selector")?;
+    let selector = args.iter().find(|a| !a.starts_with("--")).ok_or("missing Corral module selector")?;
     let idx = ctx.find_fence_index(selector)?;
     let removed = ctx.config.fences.remove(idx);
     let mut returned = 0usize;
@@ -882,7 +882,7 @@ fn cmd_delete<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(
             .unwrap()
         );
     } else {
-        let _ = writeln!(out, "Deleted fence \"{}\" ({})", removed.title, removed.id);
+        let _ = writeln!(out, "Deleted Corral module \"{}\" ({})", removed.title, removed.id);
     }
     Ok(())
 }
@@ -900,11 +900,11 @@ fn cmd_add<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(), 
         }
     }
     if pos.len() < 2 {
-        return Err("usage: corral-cli add <fence> <path>... [--move|--copy|--as-is]".into());
+        return Err("usage: corral-cli add <module> <path>... [--move|--copy|--as-is]".into());
     }
     let idx = ctx.find_fence_index(&pos[0])?;
     if ctx.config.fences[idx].portal_path.is_some() {
-        return Err("cannot add items to a folder portal fence".into());
+        return Err("cannot add items to a folder portal Corral module".into());
     }
     let held = ctx.config.fences[idx].items.clone();
     let held_lower: HashSet<String> = held.iter().map(|p| p.to_lowercase()).collect();
@@ -966,11 +966,11 @@ fn cmd_remove<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(
         }
     }
     if pos.len() < 2 {
-        return Err("usage: corral-cli remove <fence> <item>... [--keep-files]".into());
+        return Err("usage: corral-cli remove <module> <item>... [--keep-files]".into());
     }
     let idx = ctx.find_fence_index(&pos[0])?;
     if ctx.config.fences[idx].portal_path.is_some() {
-        return Err("cannot remove items from a folder portal fence".into());
+        return Err("cannot remove items from a folder portal Corral module".into());
     }
     let mut matched: Vec<String> = Vec::new();
     for q in &pos[1..] {
@@ -997,12 +997,12 @@ fn cmd_remove<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(
 
 fn cmd_move_item<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(), String> {
     if args.len() < 3 {
-        return Err("usage: corral-cli move-item <from-fence> <to-fence> <item>...".into());
+        return Err("usage: corral-cli move-item <from-module> <to-module> <item>...".into());
     }
     let from_idx = ctx.find_fence_index(&args[0])?;
     let to_idx = ctx.find_fence_index(&args[1])?;
     if ctx.config.fences[from_idx].portal_path.is_some() || ctx.config.fences[to_idx].portal_path.is_some() {
-        return Err("cannot move items to or from a folder portal fence".into());
+        return Err("cannot move items to or from a folder portal Corral module".into());
     }
     let mut moved: Vec<String> = Vec::new();
     for q in &args[2..] {
@@ -1050,7 +1050,7 @@ fn cmd_sort<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(),
     let indices: Vec<usize> = if all {
         ctx.config.fences.iter().enumerate().filter(|(_, f)| f.portal_path.is_none()).map(|(i, _)| i).collect()
     } else {
-        let sel = selector.as_deref().ok_or("usage: corral-cli sort <fence> | --all [--by name|ext|type] [--reverse]")?;
+        let sel = selector.as_deref().ok_or("usage: corral-cli sort <module> | --all [--by name|ext|type] [--reverse]")?;
         vec![ctx.find_fence_index(sel)?]
     };
 
@@ -1071,7 +1071,7 @@ fn cmd_sort<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<(),
     if ctx.json {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "reloaded": reloaded, "sorted": sorted_titles, "by": by, "reverse": reverse })).unwrap());
     } else {
-        let _ = writeln!(out, "Sorted {} fence(s) by {by}.", sorted_titles.len());
+        let _ = writeln!(out, "Sorted {} Corral module(s) by {by}.", sorted_titles.len());
     }
     Ok(())
 }
@@ -1211,7 +1211,7 @@ fn cmd_auto_sort<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Resul
             .unwrap()
         );
     } else {
-        let _ = writeln!(out, "Auto-sorted {} item(s): created {} fence(s), merged {} item(s).", entries.len(), created_count, merged_count);
+        let _ = writeln!(out, "Auto-sorted {} item(s): created {} Corral module(s), merged {} item(s).", entries.len(), created_count, merged_count);
     }
     Ok(())
 }
@@ -1464,7 +1464,7 @@ fn cmd_apply_plan<R: Read, W: Write>(ctx: &mut Ctx, args: &[String], stdin: &mut
     if ctx.json {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "reloaded": reloaded, "created": created, "updated": updated, "fence_count": ctx.config.fences.len() })).unwrap());
     } else {
-        let _ = writeln!(out, "Applied plan: created {created} fence(s), updated {updated} fence(s).");
+        let _ = writeln!(out, "Applied plan: created {created} Corral module(s), updated {updated} Corral module(s).");
     }
     Ok(())
 }
@@ -1509,7 +1509,7 @@ fn cmd_arrange<W: Write>(ctx: &mut Ctx, args: &[String], out: &mut W) -> Result<
     if ctx.json {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "reloaded": reloaded, "arranged": ctx.config.fences.len(), "monitor": mon.device_name })).unwrap());
     } else {
-        let _ = writeln!(out, "Arranged {} fence(s) on {}.", ctx.config.fences.len(), mon.device_name);
+        let _ = writeln!(out, "Arranged {} Corral module(s) on {}.", ctx.config.fences.len(), mon.device_name);
     }
     Ok(())
 }
@@ -1518,7 +1518,7 @@ fn print_help<W: Write>(out: &mut W) {
     let _ = write!(
         out,
         "\
-corral-cli - Inspect, organize, and auto-sort Corral desktop fences
+corral-cli - Inspect, organize, and auto-sort Corral modules on the desktop
 
 GLOBAL FLAGS:
   --json                 Machine-readable JSON output (ideal for agents)
@@ -1530,22 +1530,22 @@ COMMANDS:
   status                 Show Corral status, paths, settings, and counts
   monitors               List connected displays, work areas, and DPI scales
   desktop                List unorganized desktop items (with shortcut targets & URLs)
-  list | ls              List all fences and their items
-  show <fence>           Show details for one fence (by title or ID prefix)
-  create <title> [...]   Create a fence (--x --y --width --height --monitor --tint
+  list | ls              List all Corral modules and their items
+  show <module>          Show details for one Corral module (by title or ID prefix)
+  create <title> [...]   Create a Corral module (--x --y --width --height --monitor --tint
                            --title-tint --opacity --blur --icon-size --rolled-up --portal)
-  update <fence> [...]   Update fence properties/style/position (use 'default' to reset style)
-  delete <fence>         Delete a fence and return stored files to desktop (--keep-files to skip)
-  add <fence> <path>...  Add items to a fence (--move [default] | --copy | --as-is)
-  remove <fence> <item>  Remove item(s) from a fence (--keep-files to skip returning files)
+  update <module> [...]   Update Corral module properties/style/position (use 'default' to reset style)
+  delete <module>        Delete a Corral module and return stored files to desktop (--keep-files to skip)
+  add <module> <path>...  Add items to a Corral module (--move [default] | --copy | --as-is)
+  remove <module> <item>  Remove item(s) from a Corral module (--keep-files to skip returning files)
   move-item <from> <to> <item>...
-                         Move item(s) between two fences
-  sort <fence> | --all   Sort items inside fence(s) (--by name|ext|type --reverse)
+                         Move item(s) between two Corral modules
+  sort <module> | --all   Sort items inside Corral module(s) (--by name|ext|type --reverse)
   auto-sort [...]        Categorize and organize desktop items automatically
                            (--monitor M --merge --all --dry-run)
   apply-plan <file|->    Apply a JSON organization plan from a file or stdin
                            (--dry-run --replace --layout --monitor M)
-  arrange [--monitor M]  Arrange all fences in a tidy non-overlapping grid
+  arrange [--monitor M]  Arrange all Corral modules in a tidy non-overlapping grid
   reload                 Signal the running Corral GUI to reload config.json
   quit                   Signal the running Corral GUI to exit cleanly
 "

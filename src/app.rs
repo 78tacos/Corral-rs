@@ -169,7 +169,7 @@ impl App {
             self.open_fence_at(data, resolved.x, resolved.y, resolved.parked);
         }
         if self.fences.borrow().is_empty() {
-            self.create_fence("My Fence", None);
+            self.create_fence("My Corral module", None);
         } else if backfilled {
             self.request_save();
         }
@@ -389,7 +389,7 @@ impl App {
     }
 
     pub fn create_portal(&self) {
-        let Some(folder) = shell::pick_folder(self.msg_hwnd, "Choose a folder to show in a portal fence") else { return };
+        let Some(folder) = shell::pick_folder(self.msg_hwnd, "Choose a folder to show in a portal Corral module") else { return };
         let name = std::path::Path::new(&folder)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

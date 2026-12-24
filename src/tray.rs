@@ -218,18 +218,18 @@ fn show_menu(hwnd: HWND) {
     let fences_visible = app.model.get().fences_visible;
 
     let mut m = Menu::new();
-    m.item(T_NEW, "New fence", false, true);
+    m.item(T_NEW, "New Corral module", false, true);
     m.item(T_PORTAL, "New folder portal…", false, true);
-    m.item(T_ORGANIZE, "Organize desktop into fences…", false, true);
+    m.item(T_ORGANIZE, "Organize desktop into Corral modules…", false, true);
     m.separator();
-    m.item(T_TOGGLE_FENCES, if fences_visible { "Hide fences" } else { "Show fences" }, false, true);
+    m.item(T_TOGGLE_FENCES, if fences_visible { "Hide Corral modules" } else { "Show Corral modules" }, false, true);
     m.item(T_HIDE_ICONS, "Hide desktop icons", hide_icons, true);
     m.item(T_LOCK, "Lock layout", locked, true);
     m.item(T_SNAP, "Snap to edges", snap, true);
 
     let mut dbl = Menu::new();
     dbl.item(T_DBL_OFF, "Do nothing", mode == DoubleClickMode::Off, true);
-    dbl.item(T_DBL_FENCES, "Hide / show fences", mode == DoubleClickMode::Fences, true);
+    dbl.item(T_DBL_FENCES, "Hide / show Corral modules", mode == DoubleClickMode::Fences, true);
     dbl.item(T_DBL_ICONS, "Hide / show desktop icons", mode == DoubleClickMode::Icons, true);
     dbl.item(T_DBL_BOTH, "Hide / show both", mode == DoubleClickMode::Both, true);
     dbl.separator();
@@ -282,7 +282,7 @@ fn handle_command(hwnd: HWND, id: u32) {
     let app = app();
     match id {
         T_NEW => {
-            app.create_fence("New Fence", None);
+            app.create_fence("New Corral module", None);
         }
         T_PORTAL => app.create_portal(),
         T_ORGANIZE => organize(hwnd),
@@ -339,17 +339,17 @@ fn organize(hwnd: HWND) {
     let app = app();
     let entries = app.desktop_entries();
     if entries.is_empty() {
-        let t = wide("There is nothing on the desktop that isn't already in a fence.");
+        let t = wide("There is nothing on the desktop that isn't already in a Corral module.");
         unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), w!("Corral"), MB_OK) };
         return;
     }
     let text = wide(&format!(
-        "Create fences for the {} items on your desktop, grouped by type?\n\n\
+        "Create Corral modules for the {} items on your desktop, grouped by type?\n\n\
          The items are moved off the desktop into Corral's own folder ({}), so the desktop ends up empty. \
-         Drag any of them back out onto the desktop or into another fence at any time, or use \
+         Drag any of them back out onto the desktop or into another Corral module at any time, or use \
          \"Move back to desktop\" from an item's menu. Anything that cannot be moved (for example a shared \
-         desktop item) is left where it is and the fence points to it. Desktop icons will be hidden so the \
-         fences take their place (you can turn that off from this menu).",
+         desktop item) is left where it is and the Corral module points to it. Desktop icons will be hidden so the \
+         Corral modules take their place (you can turn that off from this menu).",
         entries.len(),
         app.files.root().display()
     ));

@@ -2,6 +2,13 @@
 
 All notable changes to Corral. The version number lives in `Cargo.toml`.
 
+## 2.3.0
+
+**"Fences" are now "Corral modules".**
+
+- **New name everywhere you can see it.** Menus, dialogs, the tray, the CLI help and messages, and the README and guides now say *Corral module* instead of *fence*, and the default title for a new one is "New Corral module". The Stardock Fences comparison was removed from the README.
+- **Nothing breaks.** Your saved layout and settings are read exactly as before (the `Fences` and `DoubleClickAction` entries in config.json keep their names), and `corral-cli` keeps its commands and JSON field names, so existing scripts and agents keep working. Only the placeholder in usage text changed, from `<fence>` to `<module>`. Existing modules keep whatever titles you gave them.
+
 ## 2.2.2
 
 **Bug fix: Refresh icons clears out entries whose file is gone.**

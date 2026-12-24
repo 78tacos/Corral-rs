@@ -88,7 +88,7 @@ impl Default for FenceData {
     fn default() -> Self {
         FenceData {
             id: new_id(),
-            title: "New Fence".to_string(),
+            title: "New Corral module".to_string(),
             x: 0,
             y: 0,
             width: 320,

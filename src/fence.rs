@@ -204,7 +204,7 @@ impl Fence {
         let hwnd = match created {
             Ok(h) => h,
             Err(e) => {
-                log(&format!("could not create fence window: {e}"));
+                log(&format!("could not create Corral module window: {e}"));
                 return None;
             }
         };
@@ -1460,9 +1460,9 @@ impl Fence {
                 // everything here is a file Corral moved in: removing it puts it back on the desktop
                 if single { "Move back to desktop".to_string() } else { format!("Move {} items back to desktop", paths.len()) }
             } else if single {
-                "Remove from fence".to_string()
+                "Remove from Corral module".to_string()
             } else {
-                format!("Remove {} items from fence", paths.len())
+                format!("Remove {} items from Corral module", paths.len())
             };
             m.item(CMD_REMOVE_ITEMS, &label, false, true);
         }
@@ -1564,9 +1564,9 @@ impl Fence {
         }
         m.item(CMD_REFRESH_ICONS, "Refresh icons", false, true);
         m.separator();
-        m.item(CMD_NEW_FENCE, "New fence", false, true);
+        m.item(CMD_NEW_FENCE, "New Corral module", false, true);
         m.item(CMD_NEW_PORTAL, "New folder portal…", false, true);
-        m.item(CMD_REMOVE_FENCE, "Remove this fence", false, true);
+        m.item(CMD_REMOVE_FENCE, "Remove this Corral module", false, true);
         m.separator();
         m.item(CMD_LOCK, "Lock layout", locked, true);
         m.item(CMD_HIDE_ICONS, "Hide desktop icons", hide_icons, true);
@@ -1574,7 +1574,7 @@ impl Fence {
         let Some(cmd) = self.track(m) else { return };
         match cmd {
             CMD_RENAME => {
-                if let Some(name) = crate::dialogs::input_dialog(None, "Rename fence", "Fence name:", &title) {
+                if let Some(name) = crate::dialogs::input_dialog(None, "Rename Corral module", "Corral module name:", &title) {
                     let name = name.trim().to_string();
                     if !name.is_empty() {
                         self.set_title(&name);
@@ -1632,12 +1632,12 @@ impl Fence {
                 }
             }
             CMD_NEW_FENCE => {
-                app.create_fence("New Fence", None);
+                app.create_fence("New Corral module", None);
             }
             CMD_NEW_PORTAL => app.create_portal(),
             CMD_REMOVE_FENCE => {
                 let text = crate::util::wide(&format!(
-                    "Remove the fence \"{title}\"?\n\nFiles Corral moved into it go back to your desktop. Shortcut copies it stores go to the Recycle Bin. Files and folders it only points to are not touched."
+                    "Remove the Corral module \"{title}\"?\n\nFiles Corral moved into it go back to your desktop. Shortcut copies it stores go to the Recycle Bin. Files and folders it only points to are not touched."
                 ));
                 let answer = unsafe { MessageBoxW(Some(app.msg_hwnd), PCWSTR(text.as_ptr()), w!("Corral"), MB_OKCANCEL | MB_ICONQUESTION) };
                 if answer == IDOK {
