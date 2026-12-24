@@ -263,8 +263,15 @@ impl App {
     pub fn refresh_icons(&self) {
         self.icons.clear_cache();
         let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        let mut pruned = false;
+        for f in &fences {
+            pruned |= f.forget_missing_stored();
+        }
         for f in fences {
             f.render();
+        }
+        if pruned {
+            self.save_now();
         }
     }
 

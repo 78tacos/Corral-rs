@@ -799,6 +799,30 @@ impl Fence {
         app.save_now();
     }
 
+    /// "Refresh icons": drops entries for files or shortcuts Corral stores that were moved or deleted behind its
+    /// back (for example cut out of the Files folder in Explorer). Items that only point elsewhere are kept.
+    /// Returns true when something was removed.
+    pub fn forget_missing_stored(&self) -> bool {
+        if self.is_portal() {
+            return false;
+        }
+        let app = app();
+        let gone: HashSet<String> = self
+            .data
+            .borrow()
+            .items
+            .iter()
+            .filter(|p| (app.files.is_stored(p) || app.links.is_stored(p)) && !std::path::Path::new(p.as_str()).exists())
+            .map(|p| p.to_lowercase())
+            .collect();
+        if gone.is_empty() {
+            return false;
+        }
+        self.data.borrow_mut().items.retain(|p| !gone.contains(&p.to_lowercase()));
+        self.reload_items();
+        true
+    }
+
     pub fn move_within(&self, paths: &[String], index: usize) {
         layout::move_within(&mut self.data.borrow_mut().items, paths, index);
         self.reload_items();
@@ -1598,10 +1622,14 @@ impl Fence {
             }
             CMD_SORT => self.sort_by_name(),
             CMD_REFRESH_ICONS => {
+                let pruned = self.forget_missing_stored();
                 for p in self.current_paths() {
                     app.icons.invalidate_path(&p);
                 }
                 self.render();
+                if pruned {
+                    app.save_now();
+                }
             }
             CMD_NEW_FENCE => {
                 app.create_fence("New Fence", None);
