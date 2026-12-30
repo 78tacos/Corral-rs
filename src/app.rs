@@ -175,6 +175,7 @@ impl App {
         }
 
         self.apply_desktop_icons();
+        self.preload_fence_icons();
         *self.hook.borrow_mut() = crate::desktop::install_hook(self.msg_hwnd);
     }
 
@@ -267,11 +268,35 @@ impl App {
         for f in &fences {
             pruned |= f.forget_missing_stored();
         }
-        for f in fences {
+        for f in &fences {
             f.render();
         }
         if pruned {
             self.save_now();
+        }
+        self.preload_fence_icons();
+    }
+
+    /// Retries only previously failed icon loads without clearing valid cached icons (used on drive arrival).
+    pub fn retry_failed_icons(&self) {
+        if self.icons.retry_failed() {
+            let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+            for f in &fences {
+                f.render();
+            }
+            self.preload_fence_icons();
+        }
+    }
+
+    /// Queues low-priority background icon loads for all fences (including rolled-up ones) so icons are ready
+    /// immediately when the user hovers or scrolls.
+    pub fn preload_fence_icons(&self) {
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in fences {
+            let px = f.icon_request_px();
+            for p in f.current_paths() {
+                self.icons.preload(&p, px);
+            }
         }
     }
 
@@ -334,6 +359,7 @@ impl App {
 
         self.apply_desktop_icons();
         self.refresh_backdrops();
+        self.preload_fence_icons();
     }
 
     pub fn fence_by_hwnd(&self, hwnd: HWND) -> Option<Rc<Fence>> {
@@ -341,9 +367,13 @@ impl App {
     }
 
     pub fn on_icons_ready(&self) {
-        if self.icons.pump() {
-            let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
-            for f in fences {
+        let loaded = self.icons.pump();
+        if loaded.is_empty() {
+            return;
+        }
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in fences {
+            if f.shows_any_path(&loaded) {
                 f.render();
             }
         }
@@ -429,6 +459,194 @@ impl App {
         self.save_now();
     }
 
+    /// Other non-portal fences (hwnd as isize, title) for the "Move to fence" submenu.
+    pub fn other_regular_fences(&self, exclude_hwnd: HWND) -> Vec<(isize, String)> {
+        self.fences
+            .borrow()
+            .iter()
+            .filter(|f| f.hwnd() != exclude_hwnd && !f.is_portal())
+            .map(|f| (f.hwnd().0 as isize, f.data.borrow().title.clone()))
+            .collect()
+    }
+
+    /// Sends `paths` to the Windows Recycle Bin (recoverable) and removes every recycled or already-missing
+    /// item from all non-portal fences. Returns any paths that could not be recycled.
+    pub fn delete_items(&self, paths: &[String]) -> Vec<String> {
+        let mut deleted: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for p in paths {
+            let path = Path::new(p);
+            if !path.exists() || crate::link_store::recycle_to_bin(path) {
+                deleted.push(p.clone());
+            } else {
+                failed.push(p.clone());
+            }
+        }
+        if !deleted.is_empty() {
+            let set: HashSet<String> = deleted.iter().map(|p| p.to_lowercase()).collect();
+            let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+            for f in fences {
+                if f.is_portal() {
+                    f.reload_items();
+                } else {
+                    let changed = {
+                        let mut d = f.data.borrow_mut();
+                        let before = d.items.len();
+                        d.items.retain(|p| !set.contains(&p.to_lowercase()));
+                        d.items.len() != before
+                    };
+                    if changed {
+                        f.reload_items();
+                    }
+                }
+            }
+            for p in &deleted {
+                self.icons.invalidate_path(p);
+            }
+            self.save_now();
+        }
+        failed
+    }
+
+    /// Renames a single file or folder on disk and updates every fence/portal referencing it.
+    pub fn rename_item(&self, old_path: &str, new_name: &str) -> Result<String, String> {
+        let dest = shell::plan_item_rename(old_path, new_name)?;
+        std::fs::rename(old_path, &dest).map_err(|e| format!("Could not rename item: {e}"))?;
+        let new_path = dest.to_string_lossy().into_owned();
+        self.replace_path_everywhere(old_path, &new_path);
+        self.retarget_portals(old_path, &new_path);
+        self.icons.invalidate_path(old_path);
+        self.icons.invalidate_path(&new_path);
+        self.save_now();
+        Ok(new_path)
+    }
+
+    /// Moves `paths` into `dest_dir`. Stored Corral files leave their fence (they now live in `dest_dir`);
+    /// external references update to their new path; portals reload. Returns any `(path, error)` failures.
+    pub fn move_items_to_folder(&self, source_fence: &Fence, paths: &[String], dest_dir: &Path) -> Vec<(String, String)> {
+        let mut failures = Vec::new();
+        let mut removed_from_fences: Vec<String> = Vec::new();
+        for p in paths {
+            let src = Path::new(p);
+            match crate::file_store::move_path_into_folder(src, dest_dir) {
+                Ok(dest) => {
+                    let dest_s = dest.to_string_lossy().into_owned();
+                    self.retarget_portals(p, &dest_s);
+                    self.icons.invalidate_path(p);
+                    self.icons.invalidate_path(&dest_s);
+                    if self.files.is_stored(p) || self.links.is_stored(p) {
+                        removed_from_fences.push(p.clone());
+                    } else if !source_fence.is_portal() {
+                        self.replace_path_everywhere(p, &dest_s);
+                    }
+                }
+                Err(e) => failures.push((p.clone(), e.to_string())),
+            }
+        }
+        if !removed_from_fences.is_empty() {
+            let set: HashSet<String> = removed_from_fences.iter().map(|p| p.to_lowercase()).collect();
+            let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+            for f in fences {
+                if !f.is_portal() {
+                    let changed = {
+                        let mut d = f.data.borrow_mut();
+                        let before = d.items.len();
+                        d.items.retain(|p| !set.contains(&p.to_lowercase()));
+                        d.items.len() != before
+                    };
+                    if changed {
+                        f.reload_items();
+                    }
+                }
+            }
+        }
+        if source_fence.is_portal() {
+            source_fence.reload_items();
+        }
+        self.save_now();
+        failures
+    }
+
+    /// Copies `paths` into `dest_dir` under free names. Returns any `(path, error)` failures.
+    pub fn copy_items_to_folder(&self, paths: &[String], dest_dir: &Path) -> Vec<(String, String)> {
+        let mut failures = Vec::new();
+        for p in paths {
+            if let Err(e) = crate::file_store::copy_path_into_folder(Path::new(p), dest_dir) {
+                failures.push((p.clone(), e.to_string()));
+            }
+        }
+        failures
+    }
+
+    /// Pastes files currently on the Windows clipboard into `target` (regular fence or portal folder).
+    pub fn paste_into_fence(&self, target: &Rc<Fence>) {
+        let Some((paths, is_cut)) = shell::clipboard_get_files(self.msg_hwnd) else { return };
+        if let Some(portal_dir) = target.data.borrow().portal_path.clone() {
+            let dest = Path::new(&portal_dir);
+            let failures = if is_cut {
+                self.move_items_to_folder(target, &paths, dest)
+            } else {
+                self.copy_items_to_folder(&paths, dest)
+            };
+            target.reload_items();
+            if !failures.is_empty() {
+                let msg = failures.iter().take(6).map(|(p, e)| format!("{}: {e}", shell::display_name(p))).collect::<Vec<_>>().join("\n");
+                let w = crate::util::wide(&format!("Some items could not be pasted:\n\n{msg}"));
+                unsafe { MessageBoxW(Some(self.msg_hwnd), windows::core::PCWSTR(w.as_ptr()), windows::core::w!("Corral"), MB_OK | MB_ICONWARNING) };
+            }
+            return;
+        }
+        // Regular fence: if cut from another Corral fence, transfer those items cleanly without duplicating.
+        let mut external = Vec::new();
+        if is_cut {
+            let target_hwnd = target.hwnd();
+            let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+            for p in paths {
+                let lower = p.to_lowercase();
+                let owner = fences
+                    .iter()
+                    .find(|f| f.hwnd() != target_hwnd && !f.is_portal() && f.data.borrow().items.iter().any(|x| x.to_lowercase() == lower))
+                    .cloned();
+                if let Some(src) = owner {
+                    self.transfer_items(src.hwnd().0 as isize, target, vec![p], target.data.borrow().items.len());
+                } else {
+                    external.push(p);
+                }
+            }
+        } else {
+            external = paths;
+        }
+        if !external.is_empty() {
+            let intake = if is_cut { Intake::Move } else { Intake::Copy };
+            target.add_paths(&external, None, intake);
+        }
+    }
+
+    fn replace_path_everywhere(&self, old_path: &str, new_path: &str) {
+        let old_lower = old_path.to_lowercase();
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in fences {
+            if f.is_portal() {
+                f.reload_items();
+            } else {
+                let changed = {
+                    let mut d = f.data.borrow_mut();
+                    let mut hit = false;
+                    for it in &mut d.items {
+                        if it.to_lowercase() == old_lower {
+                            *it = new_path.to_string();
+                            hit = true;
+                        }
+                    }
+                    hit
+                };
+                if changed {
+                    f.reload_items();
+                }
+            }
+        }
+    }
+
     /// True when some fence (other than a portal) holds this exact path.
     pub fn is_held(&self, path: &str) -> bool {
         let lower = path.to_lowercase();
@@ -451,7 +669,10 @@ impl App {
             }
             let Some(desktop) = self.files.home_desktop() else { return false };
             return match self.files.give_back(path, desktop) {
-                Ok(_) => true,
+                Ok(dest) => {
+                    self.retarget_portals(path, &dest.to_string_lossy());
+                    true
+                }
                 Err(e) => {
                     log(&format!("Could not move {path} back to the desktop: {e}"));
                     false
@@ -494,12 +715,36 @@ impl App {
         }
         // Moving a file another fence still points at would break that fence.
         if self.will_move_in(source) && Path::new(source).exists() {
-            match self.files.take_in(source, intake == Intake::Copy) {
-                Ok(dest) => return dest.to_string_lossy().into_owned(),
+            let copy_only = intake == Intake::Copy;
+            match self.files.take_in(source, copy_only) {
+                Ok(dest) => {
+                    let dest_s = dest.to_string_lossy().into_owned();
+                    if !copy_only {
+                        self.retarget_portals(source, &dest_s);
+                    }
+                    return dest_s;
+                }
                 Err(e) => log(&format!("Could not move {source} into Corral: {e}")),
             }
         }
         self.links.adopt(source, existing)
+    }
+
+    /// If a folder that a portal fence mirrors (or an ancestor of it) was moved from `from` to `to`,
+    /// update the portal fence so it continues showing the folder instead of going blank.
+    fn retarget_portals(&self, from: &str, to: &str) {
+        let fences: Vec<Rc<Fence>> = self.fences.borrow().clone();
+        for f in fences {
+            let updated = f
+                .data
+                .borrow()
+                .portal_path
+                .as_deref()
+                .and_then(|p| layout::retarget_portal_path(p, from, to));
+            if let Some(new_path) = updated {
+                f.change_portal(&new_path);
+            }
+        }
     }
 
     /// One-time upgrade for fences saved before shortcuts were copied: any shortcut a fence still points at
@@ -736,17 +981,24 @@ impl App {
     // ==========================================================================================================
     // Organize desktop
 
-    /// Items on the desktop that are not already in a fence.
+    /// Items on the desktop that are not already in a fence (and not mirrored by a portal fence).
     pub fn desktop_entries(&self) -> Vec<(String, bool)> {
-        let held: HashSet<String> = self
-            .fences
-            .borrow()
+        let fences = self.fences.borrow();
+        let held: HashSet<String> = fences
             .iter()
             .filter(|f| !f.is_portal())
             .flat_map(|f| f.data.borrow().items.clone())
             .map(|p| p.to_lowercase())
             .collect();
+        let portals: Vec<String> = fences
+            .iter()
+            .filter_map(|f| f.data.borrow().portal_path.clone())
+            .collect();
+        drop(fences);
         shell::desktop_entries(&held)
+            .into_iter()
+            .filter(|(p, _)| !portals.iter().any(|portal| layout::path_is_same_or_ancestor(p, portal)))
+            .collect()
     }
 
     /// Creates category fences from the desktop contents. Everything is moved off the desktop into Corral's

@@ -2,6 +2,26 @@
 
 All notable changes to Corral. The version number lives in `Cargo.toml`.
 
+## 2.4.0
+
+**Recycle Bin deletion & full right-click file handling, 4-thread priority icon loading, and folder portal protection.**
+
+- **Right-click file handling & deletion.** Right-clicking one or more items in any Corral module (regular or portal)
+  now offers **Open with…**, **Cut**, **Copy**, **Copy path(s)**, **Rename…** (safely preserving `.lnk`/`.url`/`.appref-ms`
+  extensions), **Move to folder…**, **Copy to folder…**, **Move to Corral module ▸**, and **Delete (Recycle Bin)…**
+  (recoverable, never bare-deleted). Right-clicking a module also offers **Paste** whenever files are on the
+  clipboard.
+- **Fast, reliable icon loading.** Upgraded `IconService` to a 4-thread STA worker pool with a priority queue
+  (visible/hovered items jump to the front; rolled-up modules preload in the background), coalesced `WM_APP_ICON`
+  wakeups, and targeted redraws. Fixed `WM_DEVICECHANGE` so routine device broadcasts no longer wipe cached icons
+  (only `DBT_DEVICEARRIVAL` retries previously failed items), improved `.url` icon loading, rejected all-zero
+  bitmaps, and added dual-background alpha recovery for legacy masked icons.
+- **Portal folder protection & auto-retargeting.** **Organize desktop** and `corral-cli auto-sort` now skip desktop
+  folders already mirrored by a portal module. If a portal folder is explicitly moved into Corral or back to the
+  desktop, matching portal modules automatically retarget to follow it. Missing portal folders now show
+  `"Folder not found — right-click to change folder"` instead of `"This folder is empty"`.
+- **Tests:** 74 unit & integration tests.
+
 ## 2.3.0
 
 **"Fences" are now "Corral modules".**

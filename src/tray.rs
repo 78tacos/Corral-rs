@@ -180,9 +180,13 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_DEVICECHANGE => {
-            // An external drive or volume may have arrived/changed: refresh cached icons.
-            if let Some(a) = try_app() {
-                a.refresh_icons();
+            // Only retry previously failed icons when a new volume/device arrives (DBT_DEVICEARRIVAL = 0x8000).
+            // Never wipe already-loaded icons on routine DBT_DEVNODES_CHANGED broadcasts!
+            const DBT_DEVICEARRIVAL: usize = 0x8000;
+            if wp.0 == DBT_DEVICEARRIVAL {
+                if let Some(a) = try_app() {
+                    a.retry_failed_icons();
+                }
             }
             LRESULT(0)
         }

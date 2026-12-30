@@ -45,9 +45,24 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
-      - name: Build installer
+      - name: Build installer and portable archive
         shell: pwsh
-        run: ./installer/build.ps1
+        run: |
+          ./installer/build.ps1
+          $outDir = "installer/Output"
+          $stage = Join-Path $outDir "portable-stage"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target/release/corral.exe (Join-Path $stage "Corral.exe")
+          Copy-Item target/release/corral-cli.exe (Join-Path $stage "corral-cli.exe")
+          Copy-Item README.md (Join-Path $stage "README.md")
+          $zip = Join-Path $outDir "Corral-$env:VERSION-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          Remove-Item $stage -Recurse -Force
+          $setup = Join-Path $outDir "Corral-Setup-$env:VERSION.exe"
+          @($setup, $zip) | ForEach-Object {
+            $h = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower()
+            "$h  $(Split-Path $_ -Leaf)"
+          } | Set-Content (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
 
       - name: Extract release notes
         shell: pwsh
@@ -66,9 +81,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "v$env:VERSION"
-          $asset = "installer/Output/Corral-Setup-$env:VERSION.exe"
+          $assets = @(
+            "installer/Output/Corral-Setup-$env:VERSION.exe",
+            "installer/Output/Corral-$env:VERSION-windows-x64.zip",
+            "installer/Output/SHA256SUMS.txt"
+          )
           if (gh release view $tag 2>$null) {
-            gh release upload $tag $asset --clobber
+            gh release upload $tag @assets --clobber
           } else {
-            gh release create $tag $asset --title "Corral $env:VERSION" --notes-file release-notes.md --verify-tag
+            gh release create $tag @assets --title "Corral $env:VERSION" --notes-file release-notes.md --verify-tag
           }

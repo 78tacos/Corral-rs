@@ -186,19 +186,32 @@ impl Ctx {
         })
     }
 
-    fn take(&self, source: &str, existing: &[String], mode: IntakeMode) -> String {
+    fn take(&mut self, source: &str, existing: &[String], mode: IntakeMode) -> String {
         if mode == IntakeMode::AsIs || self.files.is_stored(source) || self.links.is_stored(source) {
             return source.to_string();
         }
         if self.files.is_desktop_item(source) && !self.is_held(source) && Path::new(source).exists() {
-            if let Ok(dest) = self.files.take_in(source, mode == IntakeMode::Copy) {
-                return dest.to_string_lossy().into_owned();
+            let copy_only = mode == IntakeMode::Copy;
+            if let Ok(dest) = self.files.take_in(source, copy_only) {
+                let dest_s = dest.to_string_lossy().into_owned();
+                if !copy_only {
+                    self.retarget_portals(source, &dest_s);
+                }
+                return dest_s;
             }
         }
         self.links.adopt(source, existing)
     }
 
-    fn release_if_unused(&self, path: &str) -> bool {
+    fn retarget_portals(&mut self, from: &str, to: &str) {
+        for f in &mut self.config.fences {
+            if let Some(new_path) = f.portal_path.as_deref().and_then(|p| layout::retarget_portal_path(p, from, to)) {
+                f.portal_path = Some(new_path);
+            }
+        }
+    }
+
+    fn release_if_unused(&mut self, path: &str) -> bool {
         if self.is_held(path) {
             return true;
         }
@@ -206,8 +219,14 @@ impl Ctx {
             if !Path::new(path).exists() {
                 return true;
             }
-            let Some(desktop) = self.files.home_desktop() else { return false };
-            return self.files.give_back(path, desktop).is_ok();
+            let Some(desktop) = self.files.home_desktop().map(Path::to_path_buf) else { return false };
+            return match self.files.give_back(path, &desktop) {
+                Ok(dest) => {
+                    self.retarget_portals(path, &dest.to_string_lossy());
+                    true
+                }
+                Err(_) => false,
+            };
         }
         self.links.discard(path);
         true
@@ -222,8 +241,17 @@ impl Ctx {
             .flat_map(|f| f.items.iter())
             .map(|p| p.to_lowercase())
             .collect();
+        let portals: Vec<String> = self
+            .config
+            .fences
+            .iter()
+            .filter_map(|f| f.portal_path.clone())
+            .collect();
         let raw = collect_desktop_entries(&self.desktops, &held);
-        raw.into_iter().map(|(path, is_dir)| inspect_item(&path, is_dir)).collect()
+        raw.into_iter()
+            .filter(|(path, _)| !portals.iter().any(|portal| layout::path_is_same_or_ancestor(path, portal)))
+            .map(|(path, is_dir)| inspect_item(&path, is_dir))
+            .collect()
     }
 
     fn find_fence_index(&self, selector: &str) -> Result<usize, String> {
@@ -1758,5 +1786,51 @@ mod tests {
         let (code, _, err) = run_args(&["--config", &cfg_s, "--desktop", &desk_s, "--no-reload", "remove", "Essentials", "report.pdf"], "");
         assert_eq!(code, 0, "{err}");
         assert!(desktop.join("report.pdf").exists());
+    }
+
+    #[test]
+    fn cli_auto_sort_protects_portal_folders_and_explicit_move_retargets_portal() {
+        com();
+        let work = temp_dir("cli_portal_protect");
+        let cfg = work.join("config.json");
+        let desktop = work.join("desktop");
+        let portal_dir = desktop.join("text files");
+        let other_dir = desktop.join("other folder");
+        std::fs::create_dir_all(&portal_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(portal_dir.join("todo.txt"), "buy milk").unwrap();
+        std::fs::write(other_dir.join("a.txt"), "hi").unwrap();
+
+        let cfg_s = cfg.to_string_lossy().into_owned();
+        let desk_s = desktop.to_string_lossy().into_owned();
+        let portal_s = portal_dir.to_string_lossy().into_owned();
+
+        // Create a portal fence pointing to desktop\text files
+        let (code, _, err) = run_args(
+            &["--config", &cfg_s, "--desktop", &desk_s, "--no-reload", "create", "text files", "--portal", &portal_s],
+            "",
+        );
+        assert_eq!(code, 0, "{err}");
+
+        // auto-sort must NOT move desktop\text files (only other folder)
+        let (code, _, err) = run_args(
+            &["--config", &cfg_s, "--desktop", &desk_s, "--no-reload", "auto-sort"],
+            "",
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(portal_dir.join("todo.txt").exists(), "portal folder must stay untouched by auto-sort");
+        assert!(!other_dir.exists(), "non-portal folder should be moved into Folders fence");
+
+        // If user explicitly adds desktop\text files into Folders, the portal fence must automatically retarget!
+        let (code, _, err) = run_args(
+            &["--config", &cfg_s, "--desktop", &desk_s, "--no-reload", "add", "Folders", &portal_s],
+            "",
+        );
+        assert_eq!(code, 0, "{err}");
+        let (code, out, _) = run_args(&["--config", &cfg_s, "--desktop", &desk_s, "--json", "show", "text files"], "");
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let new_portal = v["fence"]["portal_path"].as_str().unwrap();
+        assert!(Path::new(new_portal).join("todo.txt").exists(), "retargeted portal must still point to moved folder: {new_portal}");
     }
 }

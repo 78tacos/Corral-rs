@@ -11,6 +11,12 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -82,6 +88,208 @@ pub fn show_properties(path: &str, owner: HWND) {
         ..Default::default()
     };
     let _ = unsafe { ShellExecuteExW(&mut info) };
+}
+
+/// Shows Windows's native "Open with..." app chooser for `path`.
+pub fn open_with(path: &str, owner: HWND) {
+    let file = wide(path);
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(file.as_ptr()),
+        pcszClass: PCWSTR::null(),
+        oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+    };
+    let _ = unsafe { SHOpenWithDialog(Some(owner), &info) };
+}
+
+// ---- clipboard -----------------------------------------------------------------------------------------------
+
+/// Copies plain UTF-16 text to the Windows clipboard.
+pub fn clipboard_copy_text(owner: HWND, text: &str) -> bool {
+    let w = wide(text);
+    let bytes = w.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes) {
+            let ptr = GlobalLock(hmem);
+            let set_ok = if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, ptr as *mut u8, bytes);
+                let _ = GlobalUnlock(hmem);
+                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok()
+            } else {
+                false
+            };
+            if !set_ok {
+                let _ = GlobalFree(Some(hmem));
+            }
+            set_ok
+        } else {
+            false
+        };
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Puts file paths onto the Windows clipboard as `CF_HDROP` plus `Preferred DropEffect` (Copy or Cut/Move).
+pub fn clipboard_copy_files(owner: HWND, paths: &[String], cut: bool) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let mut wide_list: Vec<u16> = Vec::new();
+    for p in paths {
+        wide_list.extend(p.encode_utf16());
+        wide_list.push(0);
+    }
+    wide_list.push(0); // double-NUL terminator
+
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let total_bytes = header_size + wide_list.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let mut ok = false;
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) {
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if !ptr.is_null() {
+                let df = DROPFILES {
+                    pFiles: header_size as u32,
+                    pt: POINT { x: 0, y: 0 },
+                    fNC: BOOL(0),
+                    fWide: BOOL(1),
+                };
+                std::ptr::copy_nonoverlapping(&df as *const DROPFILES as *const u8, ptr, header_size);
+                std::ptr::copy_nonoverlapping(
+                    wide_list.as_ptr() as *const u8,
+                    ptr.add(header_size),
+                    wide_list.len() * std::mem::size_of::<u16>(),
+                );
+                let _ = GlobalUnlock(hmem);
+                ok = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).is_ok();
+            }
+            if !ok {
+                let _ = GlobalFree(Some(hmem));
+            }
+        }
+        if ok {
+            let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            if fmt != 0 {
+                if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, std::mem::size_of::<u32>()) {
+                    let ptr = GlobalLock(heff) as *mut u32;
+                    let eff_ok = if !ptr.is_null() {
+                        *ptr = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
+                        let _ = GlobalUnlock(heff);
+                        SetClipboardData(fmt, Some(HANDLE(heff.0))).is_ok()
+                    } else {
+                        false
+                    };
+                    if !eff_ok {
+                        let _ = GlobalFree(Some(heff));
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// True when the clipboard currently holds file paths (`CF_HDROP`).
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+}
+
+/// Reads file paths currently on the clipboard, returning `(paths, is_cut)`.
+pub fn clipboard_get_files(owner: HWND) -> Option<(Vec<String>, bool)> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
+            return None;
+        }
+        if OpenClipboard(Some(owner)).is_err() {
+            return None;
+        }
+        let mut paths = Vec::new();
+        let mut is_cut = false;
+        if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
+            let hdrop = HDROP(h.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                let mut buf = vec![0u16; len as usize + 1];
+                DragQueryFileW(hdrop, i, Some(&mut buf));
+                let s = from_wide(&buf);
+                if !s.trim().is_empty() {
+                    paths.push(s);
+                }
+            }
+        }
+        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if fmt != 0 {
+            if let Ok(h) = GetClipboardData(fmt) {
+                let ptr = GlobalLock(HGLOBAL(h.0)) as *const u32;
+                if !ptr.is_null() {
+                    is_cut = (*ptr & DROPEFFECT_MOVE.0) != 0;
+                    let _ = GlobalUnlock(HGLOBAL(h.0));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        if paths.is_empty() { None } else { Some((paths, is_cut)) }
+    }
+}
+
+/// Validates and constructs the new path when renaming a single file or folder in place.
+/// Preserves hidden shortcut extensions (`.lnk`, `.url`, `.appref-ms`) when the user edits the display stem.
+pub fn plan_item_rename(path: &str, new_name: &str) -> Result<PathBuf, String> {
+    let trimmed = new_name.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Err("Name cannot be empty.".into());
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.chars().any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()) {
+        return Err("Name contains characters Windows does not allow in file names.".into());
+    }
+    let old = Path::new(path);
+    let parent = old.parent().filter(|p| !p.as_os_str().is_empty()).ok_or("Item has no parent folder.")?;
+    let old_ext = old.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let final_name = if matches!(old_ext.as_str(), "lnk" | "url" | "appref-ms") {
+        let ext_suffix = format!(".{old_ext}");
+        if trimmed.to_lowercase().ends_with(&ext_suffix) {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.{old_ext}")
+        }
+    } else {
+        trimmed.to_string()
+    };
+    let dest = parent.join(&final_name);
+    if dest.to_string_lossy().eq_ignore_ascii_case(path) {
+        return Err("Unchanged".into());
+    }
+    if dest.exists() {
+        return Err(format!("An item named \"{final_name}\" already exists here."));
+    }
+    Ok(dest)
+}
+
+/// Suggested initial text for the Rename dialog: hides `.lnk`/`.url`/`.appref-ms` extensions, keeps all others.
+pub fn rename_initial_text(path: &str) -> String {
+    let p = Path::new(path);
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if matches!(ext.as_str(), "lnk" | "url" | "appref-ms") {
+        p.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| display_name(path))
+    } else {
+        p.file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| display_name(path))
+    }
 }
 
 /// Opens Explorer with `path` highlighted.
@@ -369,5 +577,39 @@ pub fn system_scale() -> f32 {
         1.0
     } else {
         dpi as f32 / 96.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link_store::tests::temp_dir;
+
+    #[test]
+    fn plan_item_rename_preserves_shortcut_ext_and_validates() {
+        let dir = temp_dir("rename_plan");
+        let lnk = dir.join("Old.lnk");
+        let existing = dir.join("Taken.lnk");
+        let txt = dir.join("notes.txt");
+        std::fs::write(&lnk, "a").unwrap();
+        std::fs::write(&existing, "b").unwrap();
+        std::fs::write(&txt, "c").unwrap();
+
+        assert_eq!(rename_initial_text(&lnk.to_string_lossy()), "Old");
+        assert_eq!(rename_initial_text(&txt.to_string_lossy()), "notes.txt");
+
+        let renamed_lnk = plan_item_rename(&lnk.to_string_lossy(), "New Name").unwrap();
+        assert_eq!(renamed_lnk, dir.join("New Name.lnk"));
+
+        let renamed_lnk_explicit = plan_item_rename(&lnk.to_string_lossy(), "Other.lnk").unwrap();
+        assert_eq!(renamed_lnk_explicit, dir.join("Other.lnk"));
+
+        let renamed_txt = plan_item_rename(&txt.to_string_lossy(), "todo.md").unwrap();
+        assert_eq!(renamed_txt, dir.join("todo.md"));
+
+        assert!(plan_item_rename(&lnk.to_string_lossy(), "Taken").is_err());
+        assert!(plan_item_rename(&lnk.to_string_lossy(), "bad\\name").is_err());
+        assert!(plan_item_rename(&lnk.to_string_lossy(), "   ").is_err());
+        assert!(plan_item_rename(&lnk.to_string_lossy(), "Old").is_err());
     }
 }

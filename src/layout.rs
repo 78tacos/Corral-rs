@@ -160,6 +160,43 @@ pub fn normalized_rect(x1: i32, y1: i32, x2: i32, y2: i32) -> Rect {
     Rect::new(x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2))
 }
 
+fn norm_path(p: &str) -> String {
+    p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// True when `candidate` is the same path as `target` or an ancestor directory of `target` (case-insensitive).
+pub fn path_is_same_or_ancestor(candidate: &str, target: &str) -> bool {
+    let c = norm_path(candidate);
+    let t = norm_path(target);
+    if c.is_empty() || t.is_empty() {
+        return false;
+    }
+    if c == t {
+        return true;
+    }
+    t.starts_with(&c) && t.as_bytes().get(c.len()) == Some(&b'\\')
+}
+
+/// If a folder moved from `moved_from` to `moved_to` contains (or equals) `portal`, returns the updated
+/// portal path so the portal fence transparently follows the moved folder instead of going blank.
+pub fn retarget_portal_path(portal: &str, moved_from: &str, moved_to: &str) -> Option<String> {
+    let p_norm = norm_path(portal);
+    let f_norm = norm_path(moved_from);
+    if p_norm.is_empty() || f_norm.is_empty() {
+        return None;
+    }
+    let to_clean = moved_to.trim().trim_end_matches(['\\', '/']);
+    if p_norm == f_norm {
+        return Some(to_clean.to_string());
+    }
+    if p_norm.starts_with(&f_norm) && p_norm.as_bytes().get(f_norm.len()) == Some(&b'\\') {
+        let p_clean = portal.trim().replace('/', "\\");
+        let suffix = &p_clean[f_norm.len()..];
+        return Some(format!("{to_clean}{suffix}"));
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Monitor-aware fence placement
 
@@ -789,5 +826,37 @@ mod tests {
         let legacy = resolve_fence_position(2120, 150, 320, 240, None, None, None, None, &[primary.clone(), secondary_right.clone()], 0, 1.0);
         assert!(!legacy.parked);
         assert_eq!(legacy.backfill_monitor, Some(("MON-B".into(), "\\\\.\\DISPLAY2".into(), 200, 150)));
+    }
+
+    #[test]
+    fn portal_path_matching_and_retargeting() {
+        assert!(path_is_same_or_ancestor("C:\\Users\\Joe\\Desktop\\text files", "C:\\Users\\Joe\\Desktop\\text files"));
+        assert!(path_is_same_or_ancestor("C:\\Users\\Joe\\Desktop\\text files\\", "c:/users/joe/desktop/text files/sub"));
+        assert!(!path_is_same_or_ancestor("C:\\Users\\Joe\\Desktop\\text", "C:\\Users\\Joe\\Desktop\\text files"));
+
+        assert_eq!(
+            retarget_portal_path(
+                "C:\\Users\\Joe\\Desktop\\text files",
+                "C:\\Users\\Joe\\Desktop\\text files",
+                "C:\\Users\\Joe\\AppData\\Local\\Corral\\Files\\text files",
+            ),
+            Some("C:\\Users\\Joe\\AppData\\Local\\Corral\\Files\\text files".to_string())
+        );
+        assert_eq!(
+            retarget_portal_path(
+                "C:\\Users\\Joe\\Desktop\\text files\\notes",
+                "C:\\Users\\Joe\\Desktop\\text files",
+                "C:\\Users\\Joe\\AppData\\Local\\Corral\\Files\\text files",
+            ),
+            Some("C:\\Users\\Joe\\AppData\\Local\\Corral\\Files\\text files\\notes".to_string())
+        );
+        assert_eq!(
+            retarget_portal_path(
+                "C:\\Users\\Joe\\Desktop\\text files 2",
+                "C:\\Users\\Joe\\Desktop\\text files",
+                "C:\\Users\\Joe\\AppData\\Local\\Corral\\Files\\text files",
+            ),
+            None
+        );
     }
 }

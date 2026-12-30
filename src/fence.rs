@@ -27,10 +27,20 @@ pub const WM_APP_PORTAL: u32 = WM_APP + 5;
 
 // context-menu command ids
 const CMD_OPEN: u32 = 1;
-const CMD_RUNAS: u32 = 2;
-const CMD_LOCATION: u32 = 3;
-const CMD_PROPERTIES: u32 = 4;
-const CMD_REMOVE_ITEMS: u32 = 5;
+const CMD_OPEN_WITH: u32 = 2;
+const CMD_RUNAS: u32 = 3;
+const CMD_LOCATION: u32 = 4;
+const CMD_PROPERTIES: u32 = 5;
+const CMD_REMOVE_ITEMS: u32 = 6;
+const CMD_DELETE_ITEMS: u32 = 7;
+const CMD_RENAME_ITEM: u32 = 8;
+const CMD_CUT: u32 = 9;
+const CMD_COPY: u32 = 109;
+const CMD_COPY_PATH: u32 = 110;
+const CMD_MOVE_TO_FOLDER: u32 = 111;
+const CMD_COPY_TO_FOLDER: u32 = 112;
+const CMD_PASTE: u32 = 113;
+const CMD_MOVE_FENCE_BASE: u32 = 200; // + index into other regular fences
 const CMD_RENAME: u32 = 10;
 const CMD_ROLL: u32 = 11;
 const CMD_ICON_BASE: u32 = 12; // + 0,1,2 for small/medium/large
@@ -389,7 +399,11 @@ impl Fence {
         }
 
         if ui.items.is_empty() {
-            let msg = if data.portal_path.is_some() { "This folder is empty" } else { "Drop files, folders or shortcuts here" };
+            let msg = match &data.portal_path {
+                Some(folder) if !std::path::Path::new(folder).is_dir() => "Folder not found — right-click to change folder",
+                Some(_) => "This folder is empty",
+                None => "Drop files, folders or shortcuts here",
+            };
             p.text(msg, rect_f(lay.area), 12.0 * s, WEIGHT_NORMAL, Color::white(0.6), true, true, true);
         }
 
@@ -854,11 +868,27 @@ impl Fence {
         app().request_save();
     }
 
-    fn change_portal(&self, path: &str) {
+    pub fn change_portal(&self, path: &str) {
         self.data.borrow_mut().portal_path = Some(path.to_string());
         self.restart_watcher();
         self.reload_items();
         app().request_save();
+    }
+
+    /// True when this fence is currently expanded (or peeking) and displays at least one path in `paths_lower`.
+    pub fn shows_any_path(&self, paths_lower: &HashSet<String>) -> bool {
+        let ui = self.ui.borrow();
+        let rolled_closed = self.data.borrow().rolled_up && !ui.peeking;
+        if rolled_closed {
+            return false;
+        }
+        ui.items.iter().any(|it| paths_lower.contains(&it.path.to_lowercase()))
+    }
+
+    /// Pixel size at which this fence currently requests icons.
+    pub fn icon_request_px(&self) -> i32 {
+        let s = self.ui.borrow().scale;
+        (self.data.borrow().icon_size as f32 * s).ceil() as i32
     }
 
     fn restart_watcher(&self) {
@@ -1446,15 +1476,34 @@ impl Fence {
         if paths.is_empty() {
             return;
         }
+        let app = app();
         let single = paths.len() == 1;
+        let single_exists = single && std::path::Path::new(&paths[0]).exists();
+        let single_is_file = single_exists && std::path::Path::new(&paths[0]).is_file();
+        let other_fences = if !self.is_portal() { app.other_regular_fences(self.hwnd.get()) } else { Vec::new() };
+
         let mut m = Menu::new();
         m.item(CMD_OPEN, "Open", false, true);
+        m.item(CMD_OPEN_WITH, "Open with…", false, single_is_file);
         m.item(CMD_RUNAS, "Run as administrator", false, single);
         m.item(CMD_LOCATION, "Open file location", false, true);
-        m.item(CMD_PROPERTIES, "Properties", false, single);
+        m.separator();
+        m.item(CMD_CUT, "Cut", false, true);
+        m.item(CMD_COPY, "Copy", false, true);
+        m.item(CMD_COPY_PATH, if single { "Copy path" } else { "Copy paths" }, false, true);
+        m.separator();
+        m.item(CMD_RENAME_ITEM, "Rename…", false, single_exists);
+        m.item(CMD_MOVE_TO_FOLDER, "Move to folder…", false, true);
+        m.item(CMD_COPY_TO_FOLDER, "Copy to folder…", false, true);
+        if !other_fences.is_empty() {
+            let mut move_sub = Menu::new();
+            for (i, (_, title)) in other_fences.iter().enumerate() {
+                move_sub.item(CMD_MOVE_FENCE_BASE + i as u32, title, false, true);
+            }
+            m.submenu("Move to Corral module", move_sub);
+        }
+        m.separator();
         if !self.is_portal() {
-            m.separator();
-            let app = app();
             let stored = paths.iter().filter(|p| app.files.is_stored(p)).count();
             let label = if stored == paths.len() {
                 // everything here is a file Corral moved in: removing it puts it back on the desktop
@@ -1466,9 +1515,19 @@ impl Fence {
             };
             m.item(CMD_REMOVE_ITEMS, &label, false, true);
         }
+        let del_label = if single {
+            "Delete (Recycle Bin)…".to_string()
+        } else {
+            format!("Delete {} items (Recycle Bin)…", paths.len())
+        };
+        m.item(CMD_DELETE_ITEMS, &del_label, false, true);
+        m.separator();
+        m.item(CMD_PROPERTIES, "Properties", false, single);
+
         let Some(cmd) = self.track(m) else { return };
         match cmd {
             CMD_OPEN => paths.iter().for_each(|p| launch(p, None)),
+            CMD_OPEN_WITH => shell::open_with(&paths[0], app.msg_hwnd),
             CMD_RUNAS => launch(&paths[0], Some("runas")),
             CMD_LOCATION => {
                 for p in &paths {
@@ -1477,8 +1536,75 @@ impl Fence {
                     shell::reveal_in_explorer(target.as_deref().unwrap_or(p));
                 }
             }
-            CMD_PROPERTIES => shell::show_properties(&paths[0], HWND::default()),
+            CMD_CUT => {
+                shell::clipboard_copy_files(app.msg_hwnd, &paths, true);
+            }
+            CMD_COPY => {
+                shell::clipboard_copy_files(app.msg_hwnd, &paths, false);
+            }
+            CMD_COPY_PATH => {
+                let text = paths.join("\r\n");
+                shell::clipboard_copy_text(app.msg_hwnd, &text);
+            }
+            CMD_RENAME_ITEM => {
+                let initial = shell::rename_initial_text(&paths[0]);
+                if let Some(new_name) = crate::dialogs::input_dialog(None, "Rename item", "New name:", &initial) {
+                    if let Err(e) = app.rename_item(&paths[0], &new_name) {
+                        if e != "Unchanged" {
+                            let msg = crate::util::wide(&e);
+                            unsafe { MessageBoxW(Some(app.msg_hwnd), PCWSTR(msg.as_ptr()), w!("Corral"), MB_OK | MB_ICONWARNING) };
+                        }
+                    }
+                }
+            }
+            CMD_MOVE_TO_FOLDER => {
+                if let Some(dest) = shell::pick_folder(app.msg_hwnd, "Move selected items to folder") {
+                    let failures = app.move_items_to_folder(self, &paths, std::path::Path::new(&dest));
+                    if !failures.is_empty() {
+                        let detail = failures.iter().take(6).map(|(p, e)| format!("{}: {e}", shell::display_name(p))).collect::<Vec<_>>().join("\n");
+                        let msg = crate::util::wide(&format!("Some items could not be moved:\n\n{detail}"));
+                        unsafe { MessageBoxW(Some(app.msg_hwnd), PCWSTR(msg.as_ptr()), w!("Corral"), MB_OK | MB_ICONWARNING) };
+                    }
+                }
+            }
+            CMD_COPY_TO_FOLDER => {
+                if let Some(dest) = shell::pick_folder(app.msg_hwnd, "Copy selected items to folder") {
+                    let failures = app.copy_items_to_folder(&paths, std::path::Path::new(&dest));
+                    if !failures.is_empty() {
+                        let detail = failures.iter().take(6).map(|(p, e)| format!("{}: {e}", shell::display_name(p))).collect::<Vec<_>>().join("\n");
+                        let msg = crate::util::wide(&format!("Some items could not be copied:\n\n{detail}"));
+                        unsafe { MessageBoxW(Some(app.msg_hwnd), PCWSTR(msg.as_ptr()), w!("Corral"), MB_OK | MB_ICONWARNING) };
+                    }
+                }
+            }
+            c if c >= CMD_MOVE_FENCE_BASE && ((c - CMD_MOVE_FENCE_BASE) as usize) < other_fences.len() => {
+                let target_hwnd = HWND(other_fences[(c - CMD_MOVE_FENCE_BASE) as usize].0 as *mut c_void);
+                if let Some(target) = app.fence_by_hwnd(target_hwnd) {
+                    let idx = target.data.borrow().items.len();
+                    app.transfer_items(self.hwnd.get().0 as isize, &target, paths, idx);
+                }
+            }
             CMD_REMOVE_ITEMS => self.remove_paths(&paths, true),
+            CMD_DELETE_ITEMS => {
+                let prompt = if single {
+                    format!("Send \"{}\" to the Recycle Bin?", shell::display_name(&paths[0]))
+                } else {
+                    let names: Vec<String> = paths.iter().take(6).map(|p| shell::display_name(p)).collect();
+                    let more = if paths.len() > names.len() { format!("\n...and {} more", paths.len() - names.len()) } else { String::new() };
+                    format!("Send these {} items to the Recycle Bin?\n\n{}{}", paths.len(), names.join("\n"), more)
+                };
+                let w_prompt = crate::util::wide(&prompt);
+                let answer = unsafe { MessageBoxW(Some(app.msg_hwnd), PCWSTR(w_prompt.as_ptr()), w!("Delete"), MB_OKCANCEL | MB_ICONWARNING) };
+                if answer == IDOK {
+                    let failed = app.delete_items(&paths);
+                    if !failed.is_empty() {
+                        let names: Vec<String> = failed.iter().take(6).map(|p| shell::display_name(p)).collect();
+                        let msg = crate::util::wide(&format!("Could not send to the Recycle Bin:\n\n{}", names.join("\n")));
+                        unsafe { MessageBoxW(Some(app.msg_hwnd), PCWSTR(msg.as_ptr()), w!("Corral"), MB_OK | MB_ICONWARNING) };
+                    }
+                }
+            }
+            CMD_PROPERTIES => shell::show_properties(&paths[0], HWND::default()),
             _ => {}
         }
     }
@@ -1562,6 +1688,9 @@ impl Fence {
         } else {
             m.item(CMD_SORT, "Sort by name", false, true);
         }
+        if shell::clipboard_has_files() {
+            m.item(CMD_PASTE, "Paste", false, true);
+        }
         m.item(CMD_REFRESH_ICONS, "Refresh icons", false, true);
         m.separator();
         m.item(CMD_NEW_FENCE, "New Corral module", false, true);
@@ -1621,6 +1750,7 @@ impl Fence {
                 }
             }
             CMD_SORT => self.sort_by_name(),
+            CMD_PASTE => app.paste_into_fence(self),
             CMD_REFRESH_ICONS => {
                 let pruned = self.forget_missing_stored();
                 for p in self.current_paths() {

@@ -169,6 +169,37 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     candidate
 }
 
+/// Copies a file or folder into `dest_dir` under a free name (never overwrites; safe against junctions/self-nesting).
+pub fn copy_path_into_folder(source: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(dest_dir)?;
+    let name = source.file_name().ok_or_else(|| io::Error::other("no file name"))?.to_string_lossy().into_owned();
+    let dest = unique_path(dest_dir, &name);
+    copy_recursive(source, &dest)?;
+    Ok(dest)
+}
+
+/// Moves a file or folder into `dest_dir` under a free name. Uses instant rename on the same drive, or
+/// safe recursive copy + Recycle Bin across drives (never overwrites or bare-deletes).
+pub fn move_path_into_folder(source: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(dest_dir)?;
+    let name = source.file_name().ok_or_else(|| io::Error::other("no file name"))?.to_string_lossy().into_owned();
+    let dest = unique_path(dest_dir, &name);
+    match fs::rename(source, &dest) {
+        Ok(()) => Ok(dest),
+        Err(e) if e.raw_os_error() == Some(NOT_SAME_DEVICE) => {
+            if let Err(ce) = copy_recursive(source, &dest) {
+                let _ = remove_any(&dest);
+                return Err(ce);
+            }
+            if !crate::link_store::recycle_to_bin(source) {
+                log(&format!("Copied {} to {} but could not recycle the original", source.display(), dest.display()));
+            }
+            Ok(dest)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Copies a file or a whole folder. Links and junctions inside a folder are skipped rather than followed.
 pub fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
     if same_or_inside(from, to) {
@@ -381,5 +412,24 @@ mod tests {
         write(&dir.join("a.txt"), "A");
         assert!(copy_recursive(&dir, &dir.join("nested")).is_err());
         assert!(copy_recursive(&dir, &dir).is_err());
+    }
+
+    #[test]
+    fn copy_and_move_path_into_folder_avoid_overwrites() {
+        let f = fixture("folder_ops");
+        let src = f.desktop.join("doc.txt");
+        write(&src, "v1");
+        let dest_dir = f.desktop.parent().unwrap().join("dest");
+        write(&dest_dir.join("doc.txt"), "existing");
+
+        let copied = copy_path_into_folder(&src, &dest_dir).unwrap();
+        assert!(src.exists(), "copy must leave original");
+        assert_eq!(copied.file_name().unwrap().to_string_lossy(), "doc (2).txt");
+        assert_eq!(fs::read_to_string(&copied).unwrap(), "v1");
+
+        let moved = move_path_into_folder(&src, &dest_dir).unwrap();
+        assert!(!src.exists(), "move must relocate original");
+        assert_eq!(moved.file_name().unwrap().to_string_lossy(), "doc (3).txt");
+        assert_eq!(fs::read_to_string(dest_dir.join("doc.txt")).unwrap(), "existing");
     }
 }

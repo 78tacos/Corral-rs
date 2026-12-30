@@ -1,14 +1,17 @@
-//! Shell icons and thumbnails. Loaded on one background STA thread (shell COM objects need it, and slow paths
-//! must never block the UI), cached by (path, pixel size), and handed back to the UI thread as pixels.
+//! Shell icons and thumbnails. Loaded on a small pool of background STA threads (shell COM objects need STA,
+//! and one slow shortcut on a sleeping drive must never stall every other fence's icons), cached by (path,
+//! pixel size), and handed back to the UI thread as premultiplied BGRA pixels.
 
 use crate::config::log;
 use crate::util::{from_wide, wide};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
@@ -33,12 +36,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_APP_ICON: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
+/// Number of STA worker threads so one multi-second shortcut never blocks other fences' icons.
+const WORKER_COUNT: usize = 4;
+
 /// Pictures and video get real thumbnails (like the desktop does); everything else gets its icon.
 const THUMBNAIL_EXT: [&str; 14] =
     ["png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "ico", "mp4", "mkv", "mov", "avi"];
 
 /// How long to wait before retrying an icon that failed to load (e.g. a drive waking up).
-const RETRY_BACKOFF: Duration = Duration::from_secs(5);
+const RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Premultiplied BGRA pixels plus the Direct2D bitmap made from them (created lazily on the UI thread).
 pub struct IconImage {
@@ -59,9 +65,20 @@ struct Loaded {
     image: Option<(i32, i32, Vec<u8>)>,
 }
 
+struct QueueState {
+    queue: VecDeque<Request>,
+    closed: bool,
+}
+
+struct SharedQueue {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+    notified: AtomicBool,
+}
+
 pub struct IconService {
-    tx: Sender<Request>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    shared: Arc<SharedQueue>,
+    threads: Vec<std::thread::JoinHandle<()>>,
     rx: Receiver<Loaded>,
     cache: RefCell<HashMap<(String, i32), Rc<IconImage>>>,
     failed: RefCell<HashMap<(String, i32), Instant>>,
@@ -73,32 +90,56 @@ fn key(path: &str, px: i32) -> (String, i32) {
 }
 
 impl IconService {
-    /// `notify` is posted `WM_APP_ICON` whenever something new has been loaded.
+    /// `notify` is posted `WM_APP_ICON` whenever new icons have been loaded (coalesced so the UI message queue
+    /// is never flooded).
     pub fn new(notify: HWND) -> IconService {
-        let (tx, req_rx) = channel::<Request>();
+        let shared = Arc::new(SharedQueue {
+            state: Mutex::new(QueueState { queue: VecDeque::new(), closed: false }),
+            cv: Condvar::new(),
+            notified: AtomicBool::new(false),
+        });
         let (done_tx, rx) = channel::<Loaded>();
-        let notify = notify.0 as isize;
-        let thread = std::thread::Builder::new()
-            .name("icons".into())
-            .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                }
-                for req in req_rx {
-                    let image = load_icon_pixels(&req.path, req.px);
-                    if done_tx.send(Loaded { path: req.path, px: req.px, image }).is_err() {
-                        break;
-                    }
+        let notify_raw = notify.0 as isize;
+        let mut threads = Vec::with_capacity(WORKER_COUNT);
+        for idx in 0..WORKER_COUNT {
+            let shared_c = Arc::clone(&shared);
+            let done_c = done_tx.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("icons-{idx}"))
+                .spawn(move || {
                     unsafe {
-                        let _ = PostMessageW(Some(HWND(notify as *mut c_void)), WM_APP_ICON, WPARAM(0), LPARAM(0));
+                        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                     }
-                }
-                unsafe { CoUninitialize() };
-            })
-            .expect("icon thread");
+                    loop {
+                        let req = {
+                            let mut guard = shared_c.state.lock().unwrap();
+                            while guard.queue.is_empty() && !guard.closed {
+                                guard = shared_c.cv.wait(guard).unwrap();
+                            }
+                            if guard.closed && guard.queue.is_empty() {
+                                break;
+                            }
+                            guard.queue.pop_front()
+                        };
+                        let Some(req) = req else { break };
+                        let image = load_icon_pixels(&req.path, req.px);
+                        if done_c.send(Loaded { path: req.path, px: req.px, image }).is_err() {
+                            break;
+                        }
+                        if !shared_c.notified.swap(true, Ordering::SeqCst) {
+                            unsafe {
+                                let _ = PostMessageW(Some(HWND(notify_raw as *mut c_void)), WM_APP_ICON, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    }
+                    unsafe { CoUninitialize() };
+                })
+                .expect("icon worker thread");
+            threads.push(handle);
+        }
         IconService {
-            tx,
-            thread: Some(thread),
+            shared,
+            threads,
             rx,
             cache: RefCell::new(HashMap::new()),
             failed: RefCell::new(HashMap::new()),
@@ -106,8 +147,8 @@ impl IconService {
         }
     }
 
-    /// The icon if it is ready; otherwise starts loading it and returns None (a redraw follows when it arrives).
-    /// Failed icons are never cached permanently: they retry after `RETRY_BACKOFF` or after `clear_cache`.
+    /// The icon if it is ready; otherwise queues a high-priority load at the front of the queue so visible
+    /// items load before background preloads.
     pub fn get(&self, path: &str, px: i32) -> Option<Rc<IconImage>> {
         let k = key(path, px);
         if let Some(hit) = self.cache.borrow().get(&k) {
@@ -119,16 +160,54 @@ impl IconService {
             }
         }
         if self.pending.borrow_mut().insert(k) {
-            let _ = self.tx.send(Request { path: path.to_string(), px });
+            self.enqueue(Request { path: path.to_string(), px }, true);
         }
         None
     }
 
-    /// Clears all cached and failed icon entries so everything reloads fresh (e.g. after a drive connects or
-    /// when the user asks to refresh icons).
+    /// Queues a low-priority background load (e.g. for rolled-up fences at startup) if not already cached or pending.
+    pub fn preload(&self, path: &str, px: i32) {
+        let k = key(path, px);
+        if self.cache.borrow().contains_key(&k) {
+            return;
+        }
+        if let Some(&when) = self.failed.borrow().get(&k) {
+            if when.elapsed() < RETRY_BACKOFF {
+                return;
+            }
+        }
+        if self.pending.borrow_mut().insert(k) {
+            self.enqueue(Request { path: path.to_string(), px }, false);
+        }
+    }
+
+    fn enqueue(&self, req: Request, high_priority: bool) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            if guard.closed {
+                return;
+            }
+            if high_priority {
+                guard.queue.push_front(req);
+            } else {
+                guard.queue.push_back(req);
+            }
+            self.shared.cv.notify_one();
+        }
+    }
+
+    /// Clears all cached and failed icon entries so everything reloads fresh (explicit "Refresh icons" command).
     pub fn clear_cache(&self) {
         self.cache.borrow_mut().clear();
         self.failed.borrow_mut().clear();
+    }
+
+    /// Clears only failed entries so previously unavailable icons retry (e.g. when a drive is connected)
+    /// without ever wiping working cached icons. Returns true if there were any failed entries.
+    pub fn retry_failed(&self) -> bool {
+        let mut failed = self.failed.borrow_mut();
+        let had = !failed.is_empty();
+        failed.clear();
+        had
     }
 
     /// Clears cached entries for a specific path across all sizes.
@@ -138,37 +217,39 @@ impl IconService {
         self.failed.borrow_mut().retain(|(p, _), _| p != &lower);
     }
 
-    /// Moves finished icons into the cache. True if anything arrived.
-    pub fn pump(&self) -> bool {
-        let mut any = false;
+    /// Moves finished icons into the cache. Returns the set of lowercased paths that loaded cleanly.
+    pub fn pump(&self) -> HashSet<String> {
+        self.shared.notified.store(false, Ordering::SeqCst);
+        let mut loaded = HashSet::new();
         while let Ok(done) = self.rx.try_recv() {
             let k = key(&done.path, done.px);
             self.pending.borrow_mut().remove(&k);
             if let Some((w, h, bgra)) = done.image {
                 let img = Rc::new(IconImage { w, h, bgra, bitmap: RefCell::new(None) });
                 self.failed.borrow_mut().remove(&k);
+                loaded.insert(k.0.clone());
                 self.cache.borrow_mut().insert(k, img);
-                any = true;
             } else {
                 self.failed.borrow_mut().insert(k, Instant::now());
             }
         }
-        any
+        loaded
     }
 
-    /// Stops the loader thread and waits (briefly) for it, so the process never exits while a shell call is
-    /// still running on it.
+    /// Stops all loader threads and waits briefly so the process never exits mid-shell-call.
     pub fn stop(&mut self) {
-        // dropping the sender ends the thread's receive loop
-        let (dummy, _) = channel::<Request>();
-        drop(std::mem::replace(&mut self.tx, dummy));
-        if let Some(t) = self.thread.take() {
-            for _ in 0..40 {
-                if t.is_finished() {
-                    let _ = t.join();
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.closed = true;
+            guard.queue.clear();
+            self.shared.cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for t in self.threads.drain(..) {
+            while !t.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if t.is_finished() {
+                let _ = t.join();
             }
         }
     }
@@ -276,15 +357,17 @@ fn load_url_shortcut_icon(path: &str, px: i32) -> Option<(i32, i32, Vec<u8>)> {
     }
     let icon_ext = icon_path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if icon_ext == "ico" {
-        if let Some(img) = load_ico_file(&expanded, px) {
+        // Prefer IShellItemImageFactory first for crisp native 32-bit alpha & exact DPI sizing; fall back to LoadImageW.
+        return load_via_image_factory_path(&expanded, px, SIIGBF(0))
+            .or_else(|| load_ico_file(&expanded, px));
+    }
+    if icon_index == 0 {
+        if let Some(img) = load_via_image_factory_path(&expanded, px, SIIGBF_ICONONLY) {
             return Some(img);
         }
-        return load_via_image_factory_path(&expanded, px, SIIGBF(0));
     }
-    if let Some(img) = load_extracted_icon(&expanded, icon_index, px) {
-        return Some(img);
-    }
-    load_via_image_factory_path(&expanded, px, SIIGBF_ICONONLY)
+    load_extracted_icon(&expanded, icon_index, px)
+        .or_else(|| load_via_image_factory_path(&expanded, px, SIIGBF_ICONONLY))
 }
 
 fn load_lnk_smart_icon(path: &str, px: i32) -> Option<(i32, i32, Vec<u8>)> {
@@ -326,8 +409,6 @@ fn load_lnk_smart_icon(path: &str, px: i32) -> Option<(i32, i32, Vec<u8>)> {
             if !trimmed.is_empty() {
                 let expanded = expand_env(trimmed);
                 if Path::new(&expanded).exists() {
-                    // Explicit icon file exists: let normal shell handling load it (preserving overlays/tweaks),
-                    // or extract directly if needed later.
                     if let Some(img) = load_via_image_factory_path(path, px, SIIGBF_ICONONLY) {
                         return Some(img);
                     }
@@ -446,7 +527,6 @@ fn load_via_shgetfileinfo(path: &str, px: i32) -> Option<(i32, i32, Vec<u8>)> {
                 }
             }
         }
-        // Final fallback: SHGFI_ICON | SHGFI_LARGEICON
         let mut sfi2 = SHFILEINFOW::default();
         let r2 = SHGetFileInfoW(
             PCWSTR(w.as_ptr()),
@@ -464,7 +544,9 @@ fn load_via_shgetfileinfo(path: &str, px: i32) -> Option<(i32, i32, Vec<u8>)> {
     None
 }
 
-/// Renders an HICON onto a clean 32-bit top-down BGRA DIB and converts it to premultiplied BGRA.
+/// Renders an HICON onto a 32-bit top-down BGRA DIB with accurate premultiplied alpha.
+/// Uses a black+white dual-background pass for legacy masked icons (24-bit/8-bit/4-bit) whose `DrawIconEx`
+/// leaves the alpha byte at 0, so transparent backgrounds stay transparent instead of becoming black boxes.
 unsafe fn render_hicon(hicon: HICON, px: i32) -> Option<(i32, i32, Vec<u8>)> {
     let px = px.clamp(16, 256);
     let screen = GetDC(None);
@@ -491,26 +573,68 @@ unsafe fn render_hicon(hicon: HICON, px: i32) -> Option<(i32, i32, Vec<u8>)> {
         return None;
     };
     let old = SelectObject(dc, bmp.into());
-    let byte_len = (px * px * 4) as usize;
-    std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
+    let byte_len = (px as usize).checked_mul(px as usize)?.checked_mul(4)?;
 
+    // Pass 1: draw onto black background (0x00000000)
+    std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
     let ok = DrawIconEx(dc, 0, 0, hicon, px, px, 0, None, DI_NORMAL).is_ok();
-    let mut pixels = vec![0u8; byte_len];
+    let mut on_black = vec![0u8; byte_len];
     if ok {
-        std::ptr::copy_nonoverlapping(bits as *const u8, pixels.as_mut_ptr(), byte_len);
+        std::ptr::copy_nonoverlapping(bits as *const u8, on_black.as_mut_ptr(), byte_len);
     }
+
+    let result = if !ok {
+        None
+    } else if on_black.chunks_exact(4).any(|p| p[3] != 0) {
+        // Native 32-bit alpha icon
+        normalize_bgra(&mut on_black);
+        Some((px, px, on_black))
+    } else {
+        // Legacy masked icon (alpha channel untouched by DrawIconEx): draw again onto white (0x00FFFFFF)
+        // and recover exact transparency from the difference between black and white composites.
+        let slice = std::slice::from_raw_parts_mut(bits as *mut u32, byte_len / 4);
+        slice.fill(0x00FF_FFFF);
+        if DrawIconEx(dc, 0, 0, hicon, px, px, 0, None, DI_NORMAL).is_ok() {
+            let mut on_white = vec![0u8; byte_len];
+            std::ptr::copy_nonoverlapping(bits as *const u8, on_white.as_mut_ptr(), byte_len);
+            let mut out = recover_alpha_from_black_and_white(&on_black, &on_white);
+            if out.chunks_exact(4).any(|p| p[3] > 0) {
+                normalize_bgra(&mut out);
+                Some((px, px, out))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
 
     SelectObject(dc, old);
     let _ = DeleteObject(bmp.into());
     let _ = DeleteDC(dc);
-    if !ok {
-        return None;
+    result
+}
+
+/// Recovers premultiplied BGRA from an icon composited over black (`0,0,0`) and white (`255,255,255`).
+pub fn recover_alpha_from_black_and_white(on_black: &[u8], on_white: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; on_black.len()];
+    for ((b, w), dst) in on_black.chunks_exact(4).zip(on_white.chunks_exact(4)).zip(out.chunks_exact_mut(4)) {
+        // For premultiplied source over bg: on_black = src_premul, on_white = src_premul + (1 - alpha) * 255
+        // => (1 - alpha) * 255 = on_white - on_black => alpha = 255 - (on_white - on_black)
+        let diff_b = w[0].saturating_sub(b[0]) as u32;
+        let diff_g = w[1].saturating_sub(b[1]) as u32;
+        let diff_r = w[2].saturating_sub(b[2]) as u32;
+        let alpha = (255u32.saturating_sub((diff_b + diff_g + diff_r + 1) / 3)) as u8;
+        if alpha == 0 {
+            dst.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            dst[0] = b[0].min(alpha);
+            dst[1] = b[1].min(alpha);
+            dst[2] = b[2].min(alpha);
+            dst[3] = alpha;
+        }
     }
-    normalize_bgra(&mut pixels);
-    if pixels.chunks_exact(4).all(|p| p[3] == 0) {
-        return None;
-    }
-    Some((px, px, pixels))
+    out
 }
 
 /// Ensures BGRA pixels are valid premultiplied alpha for Direct2D (`r,g,b <= a`).
@@ -521,7 +645,7 @@ pub fn normalize_bgra(pixels: &mut [u8]) {
     }
     let any_alpha = pixels.chunks_exact(4).any(|p| p[3] != 0);
     if !any_alpha {
-        // Legacy 32-bit bitmap with no alpha channel at all: treat non-black or all pixels as opaque.
+        // Legacy 32-bit bitmap with no alpha channel at all: treat pixels as opaque.
         for p in pixels.chunks_exact_mut(4) {
             p[3] = 255;
         }
@@ -594,6 +718,11 @@ unsafe fn read_pixels(hbm: HBITMAP) -> Option<(i32, i32, Vec<u8>)> {
     if lines == 0 {
         return None;
     }
+    // Reject completely empty all-zero bitmaps so callers fall through to the next icon source instead of
+    // turning all-zero pixels into a solid black square.
+    if pixels.iter().all(|&b| b == 0) {
+        return None;
+    }
     normalize_bgra(&mut pixels);
     Some((w, h, pixels))
 }
@@ -618,6 +747,16 @@ mod tests {
         assert!(!looks_like_aumid("notepad.exe"));
         assert!(!looks_like_aumid("!App"));
         assert!(!looks_like_aumid("Pkg!"));
+    }
+
+    #[test]
+    fn recover_alpha_from_black_and_white_preserves_transparency_and_color() {
+        // Pixel 0: transparent (black on black, white on white) -> (0,0,0,0)
+        // Pixel 1: opaque red (0,0,255,0 on both black and white) -> (0,0,255,255)
+        let on_black = [0, 0, 0, 0, 0, 0, 255, 0];
+        let on_white = [255, 255, 255, 0, 0, 0, 255, 0];
+        let out = recover_alpha_from_black_and_white(&on_black, &on_white);
+        assert_eq!(out, vec![0, 0, 0, 0, 0, 0, 255, 255]);
     }
 
     #[test]
